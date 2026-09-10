@@ -8,6 +8,5 @@
 # per-repo and must be installed into each one: scripts/install-guards.sh
 
 /Users/rafaelzea/CPT
-/Users/rafaelzea/divegomobile
 /Users/rafaelzea/mapMarkers
 /Users/rafaelzea/warDrobe

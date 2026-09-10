@@ -31,7 +31,7 @@ stayed quiet about its own coverage would buy confidence it has not earned.
 
 - `staged` — what the pre-commit hook runs. ~0.2 s.
 - `tree` — tracked files. ~1.2 s.
-- `history` — every commit. 3 s across divegomobile's 2,409.
+- `history` — every commit. 3 s across a 2,409-commit repository.
 
 Exclusions live in `scripts/gitleaks.toml`, shared by every repo that has no
 `.gitleaks.toml` of its own. Without it a full-tree scan walks 2.6 GB of `.gguf`
