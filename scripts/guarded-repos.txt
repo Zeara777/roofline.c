@@ -15,4 +15,3 @@
 # /absolute/path/to/this/checkout
 # /absolute/path/to/another/repo
 # /absolute/path/to/a/third/repo
-# /absolute/path/to/a/fourth/repo
