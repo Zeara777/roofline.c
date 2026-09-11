@@ -1,4 +1,6 @@
 build/
+# ASAN and STRICT builds get their own trees (see the Makefile's BUILD).
+build-*/
 *.o
 *.d
 *.gguf
@@ -6,6 +8,7 @@ build/
 # Regenerating them on a different numpy build could shift the reference.
 !tests/fixtures/*.gguf
 *.bin
+__pycache__/
 .DS_Store
 compile_commands.json
 .cache/

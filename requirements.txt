@@ -46,6 +46,10 @@ pillow==12.3.0
 PyYAML==6.0.3
 regex==2026.9.3
 safetensors==0.8.0
+# Transitive, and the only dependency here that was floating: torch 2.14.0
+# declares `setuptools>=77.0.3`, so pip resolves it to whatever is newest that
+# day. Pinned to what the working .venv has (py3.10, verified 2026-09-11).
+setuptools==84.0.0
 sympy==1.14.0
 timm==1.0.29
 torch==2.14.0
