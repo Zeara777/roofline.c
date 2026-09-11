@@ -45,13 +45,19 @@ endif
 LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/dequant.c src/vit.c
 LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 
-TOOL_SRC := tools/tc_inspect.c
-TOOLS    := $(BUILD)/tc-inspect
+TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c
+TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth
+
+# pthreads live in libc on both targets (libSystem; glibc >= 2.34), so this is a
+# flag rather than a dependency. Darwin's clang warns that -pthread is unused.
+ifneq ($(UNAME_S),Darwin)
+  PTHREAD := -pthread
+endif
 
 TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_vit.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
-.PHONY: all tools test clean disk summary scan scan-history audit audit-status guards
+.PHONY: all tools test bandwidth clean disk summary scan scan-history audit audit-status guards
 .SECONDARY:
 all: tools test
 
@@ -60,6 +66,17 @@ tools: $(TOOLS)
 $(BUILD)/tc-inspect: $(BUILD)/tools/tc_inspect.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+# Standalone: it measures the machine, not the engine, so it links no library.
+$(BUILD)/tools/tc_bandwidth.o: CFLAGS += $(PTHREAD)
+$(BUILD)/tc-bandwidth: $(BUILD)/tools/tc_bandwidth.o
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $(PTHREAD) $^ $(LDLIBS) -o $@
+
+# The bandwidth every tc-inspect ceiling divides by. Refuses a sanitizer build:
+# under ASAN it would measure the sanitizer.
+bandwidth: $(BUILD)/tc-bandwidth
+	@$(if $(ASAN),echo "refusing: under ASAN this measures the sanitizer" >&2; exit 1,./$<)
 
 $(BUILD)/test_%: $(BUILD)/tests/test_%.o $(LIB_OBJ)
 	@mkdir -p $(@D)

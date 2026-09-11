@@ -20,6 +20,15 @@
 #define BOLD  "\033[1m"
 #define RST   "\033[0m"
 
+/* The bandwidth every ceiling divides by. MEASURED on this M1 (8 GB) on
+ * 2026-09-11 by `make bandwidth`: best read over four runs was 61.2-62.4 GB/s,
+ * against Apple's 68.26 GB/s spec. It is a property of the machine, not the
+ * model — on other hardware run tc-bandwidth there and pass --bw=. */
+#define TC_BW_M1_GBS 62.0
+
+static double g_bw_gbs   = TC_BW_M1_GBS;
+static bool   g_bw_given = false;
+
 static bool g_color = true;
 static const char *dim(void)  { return g_color ? DIM  : ""; }
 static const char *bold(void) { return g_color ? BOLD : ""; }
@@ -202,19 +211,22 @@ static void print_summary(const gguf_t *g)
      * once per unit of work — but the unit differs, and so does what it means.
      * For a causal LM the unit is a token and the ceiling is real: decode is
      * bandwidth-bound and no kernel beats it. For an image encoder the unit is
-     * one image at batch 1, and batching amortizes the weight read away, which
-     * is exactly why an encoder is compute-bound in practice. */
+     * an image, and every weight is reused by each of its patch tokens (257 for
+     * ViT-L/14 at 224 px). That is hundreds of FLOPs per byte, so an encoder is
+     * compute-bound already at batch 1, and this ceiling is a loose bound it
+     * never reaches — printed to compare the regimes, labelled so it cannot be
+     * mistaken for a target. */
     if (total_bytes > 0) {
-        const double bw_gbs = 68.0;   /* M1 (base) LPDDR4X, spec figure */
-        double ceiling = bw_gbs * 1e9 / (double)total_bytes;
+        double ceiling = g_bw_gbs * 1e9 / (double)total_bytes;
         gguf_str_t a;
         bool encoder = gguf_get_str(g, "general.architecture", &a) &&
                        (gguf_str_eq(a, "clip-vit") || gguf_str_eq(a, "clip-vit-fixtures"));
-        printf("\n  %sroofline at %.0f GB/s: ", dim(), bw_gbs);
+        printf("\n  %sroofline at %.1f GB/s (%s): ", dim(), g_bw_gbs,
+               g_bw_given ? "--bw" : "M1 read, measured by tc-bandwidth");
         if (encoder) {
             printf("%.1f img/s at batch 1%s\n", ceiling, rst());
-            printf("  %s(batching amortizes the weight read — an encoder is "
-                   "compute-bound in practice)%s\n", dim(), rst());
+            printf("  %s(loose: every weight serves each patch token, so an encoder "
+                   "is compute-bound even at batch 1)%s\n", dim(), rst());
         } else {
             printf("%.1f tok/s decode%s\n", ceiling, rst());
             printf("  %s(weights only — KV cache traffic makes the real ceiling "
@@ -226,7 +238,7 @@ static void print_summary(const gguf_t *g)
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: tc-inspect <model.gguf> [--tensors] [--no-meta] [--arrays=N] [--no-color]\n");
+        "usage: tc-inspect <model.gguf> [--tensors] [--no-meta] [--arrays=N] [--bw=GB/s] [--no-color]\n");
 }
 
 int main(int argc, char **argv)
@@ -241,6 +253,11 @@ int main(int argc, char **argv)
         else if (strcmp(s, "--no-meta") == 0)  show_meta = false;
         else if (strcmp(s, "--no-color") == 0) g_color = false;
         else if (strncmp(s, "--arrays=", 9) == 0) arr_show = strtoull(s + 9, NULL, 10);
+        else if (strncmp(s, "--bw=", 5) == 0) {
+            g_bw_gbs = strtod(s + 5, NULL);
+            g_bw_given = true;
+            if (!(g_bw_gbs > 0.0)) { usage(); return 2; }
+        }
         else if (s[0] == '-')                  { usage(); return 2; }
         else if (path == NULL)                 path = s;
         else                                   { usage(); return 2; }

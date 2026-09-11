@@ -150,9 +150,24 @@ mark is reported rather than guessed.
 |---|---|
 | `core/arena` | **built**, 54 checks, clean under ASAN+UBSan |
 | `io/gguf` | **built**, 71 checks, verified against a 4.58 GiB model |
+| `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
+| `quant/` dequant | **built** for F32 (zero-copy) and F16; quantized types next |
+| `models/vit` | **built**, 25 checks; fp32 embedding cosine 0.999999919 vs PyTorch |
 | `tc-inspect` | **built** |
+| `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | Unicode tables | generated, not yet wired up |
+| `io/` image preprocess | planned — blocks every real-image result |
+| Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
+
+Every check count above is what `make` printed on 2026-09-11. The scalar ViT
+forward costs **67.5 s of CPU per image**, single-threaded — the user time of
+`/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s. Against the
+≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from the shapes) that is
+≈2.4 GFLOP/s, far below any roof. That is the reference kernels doing their
+job — being obviously correct — and it is the measurement that says kernel work
+pays for the encoder. Use user time, not wall time: wall time also counts any
+time the machine spends asleep.
 
 The GGUF reader's correctness argument is worth recording: across 292 tensors of
 a real Llama-3.1-8B Q4_K_M file, tensor payloads tile the data section exactly —

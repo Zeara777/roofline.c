@@ -4,8 +4,10 @@ A transformer inference engine written from scratch in C.
 
 Named for the constraint the whole project turns on: autoregressive decode reads
 every weight once per token, so it is bandwidth-bound. That gives a hard ceiling
-before a single kernel is written — on this M1, ~68 GB/s divided by the model's
-size in bytes. It is both the optimization target and the signal to stop.
+before a single kernel is written — on this M1, 62 GB/s divided by the model's
+size in bytes. It is both the optimization target and the signal to stop. The
+62 is measured, by `make bandwidth`; Apple's spec sheet says 68.26, and every
+ceiling here used that unmeasured figure until 2026-09-11.
 
 Building a transformer inference engine from scratch in C, one layer at a time.
 Design and the accuracy discipline: [`ARCHITECTURE.md`](ARCHITECTURE.md).
@@ -14,7 +16,8 @@ The staged build plan: [`docs/bare-metal-transformers.html`](docs/bare-metal-tra
 Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURITY_GUARDS.md).
 
 ```
-01  fp32 forward pass — GGUF loader, BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU   ← in progress
+01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
+    (BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU) is deferred
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
@@ -29,6 +32,7 @@ make tools      # just the binaries
 make test       # just the tests
 make STRICT=1   # add -Wconversion -Wsign-conversion -Wdouble-promotion
 make ASAN=1     # address + UB sanitizers (use for tests, never benchmarks)
+make bandwidth  # measure memory bandwidth, the roofline's denominator
 make disk       # just the disk guard
 ```
 
@@ -58,8 +62,8 @@ before every `make test` and, via a `SessionStart` hook in
 C11, no dependencies beyond libc. Clean under `-Wall -Wextra -Wpedantic`, under
 `STRICT=1`, and under ASAN+UBSan.
 
-Binaries are prefixed `tc-` — transformer-in-C — (`tc-inspect`, later
-`tc-quant`, `tc-serve`). Deliberately never a bare `tc`: that is iproute2's
+Binaries are prefixed `tc-` — transformer-in-C — (`tc-inspect`,
+`tc-bandwidth`, later `tc-quant`, `tc-serve`). Deliberately never a bare `tc`: that is iproute2's
 traffic-control binary on Linux, and stage 02 targets an x86 Linux box.
 
 ## What works now
@@ -96,7 +100,9 @@ Against Llama-3.1-8B-Instruct Q4_K_M (4.58 GiB):
   total         292       8030261312       4.58 GiB       4.89
 
   tensor data: 4912898304 bytes used of 4912898304 in the section  (exact tiling)
-  decode ceiling at 68 GB/s: 13.8 tok/s
+
+  roofline at 62.0 GB/s (M1 read, measured by tc-bandwidth): 12.6 tok/s decode
+  (weights only — KV cache traffic makes the real ceiling lower)
 ```
 
 Two things worth noting there. **Exact tiling** — 292 tensors' payloads cover the
@@ -104,6 +110,40 @@ data section with zero bytes unaccounted — is strong evidence every block size
 the type table is correct; a single wrong size would leave a gap or an overlap.
 And the whole 4.58 GiB file loads and parses in under 10 ms, because nothing is
 read until it is touched.
+
+**`ops.c`** — the scalar fp32 reference kernels: GEMM, linear, LayerNorm, exact
+and quick GELU, softmax, multi-head attention. They are the *definition* of each
+op — never optimized, never vectorized, never threaded — and every later kernel
+is checked against them. Gated against PyTorch golden vectors in
+`tests/fixtures/ops.gguf`, with a tolerance per op.
+
+**`dequant.c`** — the seam between whatever type a file stores and the fp32 the
+kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
+converted once into the arena. Quantized types land here next, with the same
+signature.
+
+**`vit.c`** — the CLIP vision transformer forward pass, end to end: patch embed,
+24 pre-LN blocks, CLS pooling, projection. On BioCLIP-2 (ViT-L/14) the
+embedding's cosine against PyTorch is **0.999999919** in fp32, gated at five
+taps. The architecture — activation, pooling, LayerScale, eps, tensor order —
+was probed off the checkpoint, and the loader refuses a file that does not
+record it.
+
+**`tc-bandwidth`** — measures memory bandwidth, so the roofline stops resting on
+a spec sheet. Read, copy and triad over arrays far larger than every cache;
+pages locked so the compressor cannot touch them; P and E cores steered by QoS
+and the placement checked per thread; every pass verified.
+
+```sh
+make bandwidth                 # ./build/tc-bandwidth: sweep P, E and all cores
+./build/tc-bandwidth --mib=256 # bigger arrays; the result should not move
+```
+
+On this M1 (2026-09-11, AC power): the best read is 61.2–62.4 GB/s over four
+runs, 90–91% of the spec, and one P core alone reaches 59.7–62.3. The run also
+found that the obvious P/E control silently fails — a thread waiting in
+`pthread_join` lends its QoS to the thread it waits on, lifting a "background"
+worker onto a P core — so the tool polls instead, and says so in its header.
 
 ## Notes on the type table
 
@@ -142,13 +182,18 @@ round-trips the format through two independent implementations.
 
 ## Next
 
-- [ ] Tensor descriptor and op dispatch
-- [ ] Scalar fp32 reference kernels: matmul, softmax, layernorm, gelu
-- [ ] Golden-vector harness reading `*-fixtures.gguf`
-- [ ] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
-- [ ] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference
+- [x] Scalar fp32 reference kernels: matmul, softmax, layernorm, gelu
+- [x] Golden-vector harness reading `*-fixtures.gguf`
+- [x] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
+- [x] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference — 0.999999919
+- [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
+- [ ] Preprocessing: bicubic resize, centre crop, CLIP mean/std, gated against
+      PIL. Blocks every real-image result; nothing has encoded a photograph yet
 - [ ] Prototype classifier + roster filter
 - [ ] **Result:** top-1/top-3 as a function of encoder weight precision
+- [ ] *Deferred by design:* a tensor descriptor and op dispatch — the reference
+      kernels take raw pointers so the indexing stays checkable; the descriptor
+      arrives when a graph needs it (see `src/ops.h`)
 - [ ] *Deferred:* BPE tokenizer and the causal-LM path
 
 ## Licence and attribution
