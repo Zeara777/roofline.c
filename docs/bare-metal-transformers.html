@@ -301,7 +301,7 @@ footer{
     <dl class="rig">
       <div><dt>Primary</dt><dd>Apple M1 · 8 core</dd></div>
       <div><dt>Memory</dt><dd>8 GB unified</dd></div>
-      <div><dt>Bandwidth</dt><dd>≈68 GB/s</dd></div>
+      <div><dt>Bandwidth</dt><dd>62 GB/s measured · 68.26 spec</dd></div>
       <div><dt>Second box</dt><dd>Linux x86-64</dd></div>
       <div><dt>GPU path</dt><dd>Metal only</dd></div>
       <div><dt>CUDA</dt><dd class="no">unavailable</dd></div>
@@ -579,11 +579,11 @@ footer{
     <div class="roof">
       <h3>Why decode speed is arithmetic, not luck</h3>
       <p>Autoregressive decode reads every weight once per token, so it is bandwidth-bound. That gives you a ceiling before you write a line of kernel — and a way to know when to stop optimizing.</p>
-      <div class="calc">M1 memory bandwidth        ≈ 68 GB/s
+      <div class="calc">M1 memory bandwidth          62 GB/s   (make bandwidth; spec 68.26)
 
-Qwen3-0.6B  @ Q4_K  0.4 GB  →  ceiling ≈ 170 tok/s
-SmolLM3-3B  @ Q4_K  1.9 GB  →  ceiling ≈  36 tok/s
-Llama-3.1-8B @ Q4_K 4.9 GB  →  ceiling ≈  14 tok/s</div>
+Qwen3-0.6B  @ Q4_K  0.4 GB  →  ceiling ≈ 155 tok/s
+SmolLM3-3B  @ Q4_K  1.9 GB  →  ceiling ≈  33 tok/s
+Llama-3.1-8B @ Q4_K 4.9 GB  →  ceiling ≈  12.6 tok/s</div>
       <p style="margin:12px 0 0">Hit 60–70% of the ceiling and the remaining work is in prefill, not decode. This single calculation is also the honest answer to "why is quantization worth it" — at Q4 you move a quarter of the bytes, so you get roughly four times the tokens.</p>
     </div>
   </section>
