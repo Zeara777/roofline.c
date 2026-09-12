@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_writer import GGUFWriter  # noqa: E402
 
 OUT = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "image.gguf"
+PPM = OUT.parent / "photo.ppm"
 
 # BioCLIP-2's, from its preprocess_cfg — the same numbers the exporter writes
 # into every model file as clip-vit.preprocess.{mean,std}.
@@ -131,6 +132,26 @@ CASES = [
 ]
 
 
+def build_case(want):
+    """Rebuild one case's input array. The generators are seeded from one shared
+    rng consumed in CASES order, so this replays that order rather than calling
+    the builder directly — the arrays must match the ones written above."""
+    local = np.random.default_rng(0)
+    global rng
+    saved, rng = rng, local
+    try:
+        out = None
+        for name, build, iw, ih, _t, _k in CASES:
+            arr = build(iw, ih)
+            if name == want:
+                out = arr
+        if out is None:
+            raise KeyError(want)
+        return out
+    finally:
+        rng = saved
+
+
 def main():
     w = GGUFWriter(str(OUT))
     w.add_string("general.architecture", "clip-vit-image-fixtures")
@@ -162,6 +183,15 @@ def main():
 
     total = w.write()
     print(f"wrote {OUT}  ({total/1e3:.1f} KB)")
+
+    # The same pixels again as a binary P6, so src/ppm.c has a real file to be
+    # gated on: decoding it must reproduce `in.photo` byte for byte. Written
+    # here rather than by hand so the two can never drift apart.
+    photo = build_case("photo")
+    with open(PPM, "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (photo.shape[1], photo.shape[0]))
+        f.write(photo.tobytes())
+    print(f"wrote {PPM}  ({PPM.stat().st_size/1e3:.1f} KB)")
 
 
 if __name__ == "__main__":

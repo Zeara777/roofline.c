@@ -42,11 +42,12 @@ ifdef ASAN
   LDFLAGS += -fsanitize=address,undefined
 endif
 
-LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/dequant.c src/vit.c src/image.c
+LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/dequant.c src/vit.c src/image.c \
+            src/ppm.c
 LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 
-TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c
-TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth
+TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c
+TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode
 
 # pthreads live in libc on both targets (libSystem; glibc >= 2.34), so this is a
 # flag rather than a dependency. Darwin's clang warns that -pthread is unused.
@@ -54,7 +55,8 @@ ifneq ($(UNAME_S),Darwin)
   PTHREAD := -pthread
 endif
 
-TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_vit.c tests/test_image.c
+TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_vit.c \
+            tests/test_image.c tests/test_ppm.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
 .PHONY: all tools test bandwidth clean disk summary scan scan-history audit audit-status guards
@@ -64,6 +66,10 @@ all: tools test
 tools: $(TOOLS)
 
 $(BUILD)/tc-inspect: $(BUILD)/tools/tc_inspect.o $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(BUILD)/tc-encode: $(BUILD)/tools/tc_encode.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 

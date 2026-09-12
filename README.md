@@ -203,6 +203,39 @@ The fixture generator asserts, before writing anything, that its own PIL+numpy
 reference equals the transform `open_clip` actually builds — so the fixture
 cannot drift from the library it stands in for.
 
+**`ppm.c`** — the last mile, and deliberately the smallest one. No JPEG or PNG
+decoder is coming: those are a lot of attack surface for a step that is not the
+research question. Binary Netpbm needs no library, so conversion is whatever the
+machine already has (`magick`, `ffmpeg`, `sips`) and the engine parses a 15-byte
+header. Strictly — including the rule that exactly **one** whitespace byte
+separates the header from the raster, because skipping "all whitespace" there
+eats the first pixel of any image starting with 0x20 and shifts every row after
+it, which still looks almost right. `tests/fixtures/photo.ppm` holds the same
+pixels as the `photo` fixture inside `image.gguf`, so the decoder is gated
+against them byte for byte rather than against a hand-written 2x2.
+
+**`tc-encode`** — a photograph in, an embedding out: the first path through the
+engine that starts from a file rather than a fixture.
+
+```
+$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm \
+      --compare bioclip2-vit-l14-f16.gguf
+  320x240 RGB -> resize 298x224 -> crop 224        (1.6 ms)
+  embedding[768]  norm 46.252570                   (71.38 s, scalar, 1 thread)
+
+  the cost of that file's precision, on this image
+    cosine      0.999999755
+    max |delta| 4.212e-03
+    norm ratio  0.999946
+```
+
+`--compare` exists because the accuracy gate runs against the **F32** export on
+purpose, so its tolerances mean "kernel bug" rather than "f16 rounding". That
+leaves the cost of f16 unmeasured, and an unmeasured cost quietly becomes a
+hidden allowance. So it gets encoded twice and printed. One image is an order of
+magnitude, not a result — the result is top-1/top-3 over a real label space,
+which is what stage 02 is for.
+
 Fixtures are written as GGUF too, so the C tests read them with the loader that
 already exists rather than a second file format. `tools/gguf_writer.py` is a
 pure-Python mirror of `src/gguf.c` — writing with one and reading with the other
@@ -217,8 +250,8 @@ round-trips the format through two independent implementations.
 - [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
-- [ ] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM) and a
-      `tc-encode` tool. Nothing has encoded a photograph yet
+- [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and
+      `tc-encode` — decode → preprocess → encode, from a file on disk
 - [ ] Prototype classifier + roster filter
 - [ ] **Result:** top-1/top-3 as a function of encoder weight precision
 - [ ] *Deferred by design:* a tensor descriptor and op dispatch — the reference
