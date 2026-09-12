@@ -46,8 +46,9 @@ LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/dequant.c src/vit.c src/image.c
             src/ppm.c
 LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 
-TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c
-TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode
+TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c tools/tc_flops.c
+TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode \
+            $(BUILD)/tc-flops
 
 # pthreads live in libc on both targets (libSystem; glibc >= 2.34), so this is a
 # flag rather than a dependency. Darwin's clang warns that -pthread is unused.
@@ -59,7 +60,7 @@ TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_vit
             tests/test_image.c tests/test_ppm.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
-.PHONY: all tools test bandwidth clean disk summary scan scan-history audit audit-status guards
+.PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards
 .SECONDARY:
 all: tools test
 
@@ -73,6 +74,13 @@ $(BUILD)/tc-encode: $(BUILD)/tools/tc_encode.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
+# The compute roof. Threads like tc-bandwidth, but links the library too so the
+# reference kernel can be measured against the peak it is being compared to.
+$(BUILD)/tools/tc_flops.o: CFLAGS += $(PTHREAD)
+$(BUILD)/tc-flops: $(BUILD)/tools/tc_flops.o $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $(PTHREAD) $^ $(LDLIBS) -o $@
+
 # Standalone: it measures the machine, not the engine, so it links no library.
 $(BUILD)/tools/tc_bandwidth.o: CFLAGS += $(PTHREAD)
 $(BUILD)/tc-bandwidth: $(BUILD)/tools/tc_bandwidth.o
@@ -82,6 +90,10 @@ $(BUILD)/tc-bandwidth: $(BUILD)/tools/tc_bandwidth.o
 # The bandwidth every tc-inspect ceiling divides by. Refuses a sanitizer build:
 # under ASAN it would measure the sanitizer.
 bandwidth: $(BUILD)/tc-bandwidth
+	@$(if $(ASAN),echo "refusing: under ASAN this measures the sanitizer" >&2; exit 1,./$<)
+
+# The other roof. Same refusal: under a sanitizer this measures the sanitizer.
+flops: $(BUILD)/tc-flops
 	@$(if $(ASAN),echo "refusing: under ASAN this measures the sanitizer" >&2; exit 1,./$<)
 
 $(BUILD)/test_%: $(BUILD)/tests/test_%.o $(LIB_OBJ)

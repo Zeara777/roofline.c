@@ -80,6 +80,29 @@ payloads are pointers *into* the mapping. Nothing is copied. Every read is bound
 checked against the mapping, so a truncated or corrupt file produces a message
 rather than a segfault.
 
+**`tc-flops`** — the other roof. `tc-bandwidth` measured the memory ceiling;
+this measures the compute one, and then measures the engine's own kernel against
+it, which is the number that decides whether optimizing is worth anything.
+
+```
+$ ./build/tc-flops
+  fp32 FMA, 16 independent chains, NEON 4-wide
+    1 thread               101.8 GFLOP/s      <- 99.4% of the 102.4 spec product
+    8 threads              471.3 GFLOP/s
+  the ridge point
+    471.3 GFLOP/s / 62.0 GB/s = 7.6 flops per byte
+  tc_ref_gemm — the engine's actual kernel
+    [257,1024] x [4096,1024]^T     2.43 GFLOP/s   0.52% of peak
+    arithmetic intensity 128.5 flops/byte
+```
+
+Two things settle there. The spec product for one P core — 4 FMA pipes ×
+3.2 GHz × 4 lanes × 2 — turns out to be within 0.6% of what the machine does,
+which is unusually honest for a spec. And the encoder's matmul carries 128.5
+flops per byte against a ridge of 7.6, so it sits ~17x to the *right* of the
+knee: **compute-bound at batch 1, measured on both axes rather than argued**.
+The scalar reference kernel is 0.52% of peak, and that gap is stage 02's budget.
+
 **`tc-inspect`** — dumps a model's structure. Stage 01's first checkpoint.
 
 ```sh
@@ -248,6 +271,8 @@ round-trips the format through two independent implementations.
 - [x] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
 - [x] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference — 0.999999919
 - [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
+- [x] Measure the *other* roof too — 101.8 GFLOP/s on one thread, 471.3 on
+      eight; `tc_ref_gemm` sits at 0.52% of it
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and
