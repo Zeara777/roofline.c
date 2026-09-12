@@ -175,6 +175,34 @@ $ .venv/bin/python tools/export_vit_gguf.py --config-only
     fp16 607.9 MB   Q8_0 323.0 MB   Q4_K 171.0 MB
 ```
 
+**`image.c`** — the other half of the encoder path: pixels to the tensor
+`tc_vit_encode` takes. It is not "a bicubic resize", it is *PIL's*, ported from
+`Resample.c` — 22-bit fixed-point coefficients, the accumulator started at 2^21
+so the final shift rounds half up, a clip to a byte after **every** pass, filter
+support scaled by the downsample factor, and a pass skipped outright when its
+dimension does not change. Then torchvision's centre crop (round-half-to-even
+offsets) and `ToTensor`+`Normalize` in fp32, sub then div, in that order.
+
+Going that far is not perfectionism. PIL resamples 8-bit images in fixed point
+and clips between passes, so a float bicubic lands up to 1/255 per channel away;
+divided by a CLIP std of ~0.26 that is ~1.4e-2 in tensor space — about **500x
+the 2.5e-5 that f16 weights cost on the embedding**. Measuring that f16 cost is
+why this engine exists, so a preprocessing mismatch of that size would not look
+like a bug, it would look like a quantization result. Hence the gate is equality:
+
+```
+$ ./build/test_image
+   6 cases, gated byte-for-byte against PIL
+     noise_land     64x48  -> resize  42x32  -> crop 32  + tensor
+     photo         320x240 -> resize 298x224 -> crop 224  + tensor
+   contract: sizes, refusals, exhaustion
+   70 checks ok
+```
+
+The fixture generator asserts, before writing anything, that its own PIL+numpy
+reference equals the transform `open_clip` actually builds — so the fixture
+cannot drift from the library it stands in for.
+
 Fixtures are written as GGUF too, so the C tests read them with the loader that
 already exists rather than a second file format. `tools/gguf_writer.py` is a
 pure-Python mirror of `src/gguf.c` — writing with one and reading with the other
@@ -187,8 +215,10 @@ round-trips the format through two independent implementations.
 - [x] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
 - [x] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference — 0.999999919
 - [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
-- [ ] Preprocessing: bicubic resize, centre crop, CLIP mean/std, gated against
-      PIL. Blocks every real-image result; nothing has encoded a photograph yet
+- [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
+      mean/std — gated at **byte equality** against PIL, 70 checks
+- [ ] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM) and a
+      `tc-encode` tool. Nothing has encoded a photograph yet
 - [ ] Prototype classifier + roster filter
 - [ ] **Result:** top-1/top-3 as a function of encoder weight precision
 - [ ] *Deferred by design:* a tensor descriptor and op dispatch — the reference

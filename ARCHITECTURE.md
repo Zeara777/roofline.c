@@ -121,6 +121,16 @@ The part that makes this a research project rather than a demo.
    task accuracy is. For an LM that is perplexity on held-out text. For a
    classifier it is top-1 and top-3 over the real label space.
 
+**And one place where a tolerance would be the wrong instrument.** Preprocessing
+is gated at *equality*, byte for byte, against PIL. A tolerance there is not
+merely loose, it is self-defeating: PIL resamples in fixed point and clips to a
+byte between passes, so the smallest "reasonable" disagreement — 1/255 of a
+channel — is ~1.4e-2 once divided by a CLIP std, roughly 500x the 2.5e-5 that
+f16 weights cost on the embedding. Any tolerance wide enough to admit a
+close-but-different resampler is wide enough to swallow the measurement this
+engine exists to make. The input to a measurement has to be exact, or the
+measurement is of something else.
+
 **The regression harness is the deliverable, not a side effect.** Every kernel
 change reruns levels 1 and 2, and any change beyond tolerance fails. Most
 from-scratch engines optimize and hope; the interesting research question here
@@ -156,11 +166,11 @@ mark is reported rather than guessed.
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | Unicode tables | generated, not yet wired up |
-| `io/` image preprocess | planned — blocks every real-image result |
+| `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |
 | Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
 
-Every check count above is what `make` printed on 2026-09-11. The scalar ViT
+Every check count above is what `make` printed on 2026-09-12. The scalar ViT
 forward costs **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s. Against the
 ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from the shapes) that is

@@ -21,7 +21,7 @@ T_UINT32, T_INT32, T_FLOAT32, T_BOOL = 4, 5, 6, 7
 T_STRING, T_ARRAY, T_UINT64, T_INT64, T_FLOAT64 = 8, 9, 10, 11, 12
 
 # ggml tensor types — must match ggml_type_t in src/gguf.h
-GGML_F32, GGML_F16 = 0, 1
+GGML_F32, GGML_F16, GGML_I8 = 0, 1, 24
 
 
 def _str(s: str) -> bytes:
@@ -65,6 +65,14 @@ class GGUFWriter:
             arr, ty = np.ascontiguousarray(arr, dtype="<f4"), GGML_F32
         elif dtype == "f16":
             arr, ty = np.ascontiguousarray(arr, dtype="<f2"), GGML_F16
+        elif dtype == "u8":
+            # ggml has no unsigned byte type, so 8-bit pixel data travels as I8
+            # and the C side reads the bytes back as uint8_t. Values must be
+            # 0..255; anything else is a caller bug, not a silent wrap.
+            arr = np.ascontiguousarray(arr)
+            if arr.dtype != np.uint8:
+                raise ValueError(f"{name}: u8 tensor needs a uint8 array, got {arr.dtype}")
+            arr, ty = arr.view(np.int8), GGML_I8
         else:
             raise ValueError(f"unsupported dtype {dtype}")
         if arr.ndim < 1 or arr.ndim > 4:
