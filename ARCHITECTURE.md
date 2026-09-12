@@ -165,6 +165,7 @@ mark is reported rather than guessed.
 | `models/vit` | **built**, 25 checks; fp32 embedding cosine 0.999999919 vs PyTorch |
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
+| `tc-flops` | **built**; fp32 peak 101.8 GFLOP/s /thread, 471.3 /chip; ridge 7.6 flops/byte |
 | Unicode tables | generated, not yet wired up |
 | `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |
 | `io/` ppm decoder | **built**, 93 checks; P6/P5 only, strict header, gated against the preprocessing fixture |
