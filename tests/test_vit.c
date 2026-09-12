@@ -9,8 +9,11 @@
  * Gate against the F32 export, not the F16 one. The fixtures were produced by
  * PyTorch from fp32 weights, so an F16 file would fold weight rounding into
  * every tolerance and leave no error budget that means "kernel bug". What F16
- * costs is a measurement of its own — tools/tc_encode.c reports it — not
- * something to hide inside a correctness threshold.
+ * costs is a measurement of its own, not something to hide inside a
+ * correctness threshold, and `tc-encode MODEL.gguf IMG.ppm --compare F16.gguf`
+ * is what reports it. MEASURED on tests/fixtures/photo.ppm, 2026-09-12:
+ * cosine 0.999999755, max |delta| 4.2e-3, norm ratio 0.999946 — one image,
+ * so it is an order of magnitude, not a published figure.
  *
  * The model is 1.2 GB and not in the repo, so this SKIPS when it is absent
  * rather than failing: a fresh clone must still go green on `make test`.

@@ -167,6 +167,8 @@ mark is reported rather than guessed.
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | Unicode tables | generated, not yet wired up |
 | `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |
+| `io/` ppm decoder | **built**, 93 checks; P6/P5 only, strict header, gated against the preprocessing fixture |
+| `tc-encode` | **built**; file → embedding, and `--compare` measures what a precision costs |
 | Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
 
