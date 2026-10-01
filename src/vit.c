@@ -1,6 +1,7 @@
 #include "vit.h"
 
 #include "dequant.h"
+#include "gemm.h"
 #include "ops.h"
 
 #include <stdio.h>
@@ -179,7 +180,12 @@ void tc_vit_free(tc_vit_t *m)
     gguf_close(&m->gguf);
 }
 
-/* ---------------------------------------------------------------- forward */
+/* ---------------------------------------------------------------- forward
+ *
+ * Matmuls go through the stage-02 kernel (gemm.h), which test_gemm gates
+ * against the scalar reference; everything else — norms, GELU, attention —
+ * is still the reference implementation, so that is where the next profile
+ * will point. test_vit gates this whole forward against PyTorch either way. */
 
 size_t tc_vit_scratch_bytes(const tc_vit_t *m)
 {
@@ -252,7 +258,7 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
             return false;
         }
         im2patch(m, pixels, patches);
-        tc_ref_linear(x + D, patches, m->patch_embd, NULL, Ti - 1, Di, (int)pdim);
+        tc_linear(x + D, patches, m->patch_embd, NULL, Ti - 1, Di, (int)pdim);
         /* patches is dead now, but the arena is LIFO and x sits below it, so
          * it stays allocated until the release below. 588 KB, once. */
     }
@@ -273,19 +279,19 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
          * Three calls, no gather: heads then sit contiguous within each row,
          * which is the layout tc_ref_mha documents. */
         const size_t blk = D * D;
-        tc_ref_linear(q, h, b->qkv_w + 0 * blk, b->qkv_b + 0 * D, Ti, Di, Di);
-        tc_ref_linear(k, h, b->qkv_w + 1 * blk, b->qkv_b + 1 * D, Ti, Di, Di);
-        tc_ref_linear(v, h, b->qkv_w + 2 * blk, b->qkv_b + 2 * D, Ti, Di, Di);
+        tc_linear(q, h, b->qkv_w + 0 * blk, b->qkv_b + 0 * D, Ti, Di, Di);
+        tc_linear(k, h, b->qkv_w + 1 * blk, b->qkv_b + 1 * D, Ti, Di, Di);
+        tc_linear(v, h, b->qkv_w + 2 * blk, b->qkv_b + 2 * D, Ti, Di, Di);
 
         tc_ref_mha(attn, q, k, v, Ti, m->n_head, m->head_dim, sm);
-        tc_ref_linear(h, attn, b->out_w, b->out_b, Ti, Di, Di);
+        tc_linear(h, attn, b->out_w, b->out_b, Ti, Di, Di);
         tc_ref_add(x, x, h, T * D);
 
         tc_ref_layernorm(h, x, b->ln2_g, b->ln2_b, Ti, Di, m->ln_eps);
-        tc_ref_linear(ffn, h, b->up_w, b->up_b, Ti, Fi, Di);
+        tc_linear(ffn, h, b->up_w, b->up_b, Ti, Fi, Di);
         if (m->quick_gelu) tc_ref_gelu_quick(ffn, ffn, T * F);
         else               tc_ref_gelu(ffn, ffn, T * F);
-        tc_ref_linear(h, ffn, b->down_w, b->down_b, Ti, Di, Fi);
+        tc_linear(h, ffn, b->down_w, b->down_b, Ti, Di, Fi);
         tc_ref_add(x, x, h, T * D);
 
         if (tap && i == 0)              tap(ud, "blk0", x, Ti, Di);
@@ -297,7 +303,7 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
 
     /* CLS row only. v.proj is [D, d_out] — a bare nn.Parameter used as
      * `pooled @ proj`, NOT an nn.Linear weight, so it is NOT transposed. */
-    tc_ref_gemm(out, x, m->proj, 1, m->d_out, Di, false);
+    tc_gemm(out, x, m->proj, 1, m->d_out, Di, false);
     if (tap) tap(ud, "embedding", out, 1, m->d_out);
 
     arena_release(scratch, mark);

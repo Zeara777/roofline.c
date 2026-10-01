@@ -93,19 +93,23 @@ static void cmp(const char *what, const float *got, const float *want_,
  * not a round number chosen to pass. A real kernel bug is never a factor of
  * ten out, it is a factor of everything, so 10x leaves no room to hide one.
  *
- * The measured values, for whoever has to move these later:
- *   ln_pre 3.8e-6   blk0 1.3e-5   blk_last 4.7e-4   ln_post 3.5e-4   emb 2.5e-5
+ * The measured values, for whoever has to move these later. Two kernels have
+ * run this forward, and the bound covers the larger of each pair, because an
+ * ISA without a stage-02 kernel still runs the scalar path:
+ *   scalar   ln_pre 3.8e-6   blk0 1.3e-5   blk_last 4.7e-4   ln_post 3.5e-4   emb 2.5e-5
+ *   tc_gemm  ln_pre 1.5e-5   blk0 1.1e-5   blk_last 7.0e-4   ln_post 3.7e-4   emb 6.5e-5
+ * The cosine did not move: 0.999999919 under both.
  *
  * ⚠️ Cross-ISA: clang contracts a*b+c into an FMA where the hardware has one,
  * so x86-without-FMA and arm64 do not produce bit-identical results. That
  * difference is far below these bounds, but if this trips on the Linux box it
  * is evidence, not a flake — read the numbers before widening anything. */
 static const struct { const char *name; float atol, rtol; } TOL[] = {
-    { "ln_pre",    5e-5f, 1e-4f },
+    { "ln_pre",    1.5e-4f, 1e-4f },
     { "blk0",      1.5e-4f, 1e-4f },
-    { "blk_last",  5e-3f, 1e-3f },
+    { "blk_last",  7e-3f, 1e-3f },
     { "ln_post",   4e-3f, 1e-3f },
-    { "embedding", 3e-4f, 1e-3f },
+    { "embedding", 6e-4f, 1e-3f },
 };
 
 static void check_tap(void *ud, const char *name, const float *data, int rows, int cols)
@@ -180,7 +184,7 @@ int main(void)
     CHECK(emb != NULL);
     if (emb == NULL) return 1;
 
-    printf("   encoding (scalar reference kernels, one image)...\n");
+    printf("   encoding (tc_gemm matmuls, reference everything else, one image)...\n");
     CHECK(tc_vit_encode(&m, px, emb, &scratch, check_tap, NULL));
 
     /* Cosine against the normalized reference. This is the number that

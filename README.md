@@ -19,6 +19,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
     (BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU) is deferred
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
+                                                    ← opened: NEON fp32 GEMM at
+    80% of the single-thread roof; quantized kernels and threads next
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
 05  training in C — every backward pass derived by hand   (companion binary)
@@ -87,21 +89,28 @@ it, which is the number that decides whether optimizing is worth anything.
 ```
 $ ./build/tc-flops
   fp32 FMA, 16 independent chains, NEON 4-wide
-    1 thread               101.8 GFLOP/s      <- 99.4% of the 102.4 spec product
-    8 threads              471.3 GFLOP/s
+    1 thread               102.0 GFLOP/s      <- 99.6% of the 102.4 spec product
+    8 threads              456.8 GFLOP/s
   the ridge point
-    471.3 GFLOP/s / 62.0 GB/s = 7.6 flops per byte
-  tc_ref_gemm — the engine's actual kernel
-    [257,1024] x [4096,1024]^T     2.43 GFLOP/s   0.52% of peak
+    456.8 GFLOP/s / 62.0 GB/s = 7.4 flops per byte
+  tc_ref_gemm — the reference, the definition of the op
+    [257,1024] x [4096,1024]^T      2.40 GFLOP/s   0.52% of peak
     arithmetic intensity 128.5 flops/byte
+  tc_gemm — stage 02, NEON 4x4 tile, one thread
+    [257,1024] x [4096,1024]^T     82.01 GFLOP/s   80.4% of 1-thread peak, 34.2x the reference
 ```
 
 Two things settle there. The spec product for one P core — 4 FMA pipes ×
 3.2 GHz × 4 lanes × 2 — turns out to be within 0.6% of what the machine does,
 which is unusually honest for a spec. And the encoder's matmul carries 128.5
-flops per byte against a ridge of 7.6, so it sits ~17x to the *right* of the
+flops per byte against a ridge of ~7.5, so it sits ~17x to the *right* of the
 knee: **compute-bound at batch 1, measured on both axes rather than argued**.
-The scalar reference kernel is 0.52% of peak, and that gap is stage 02's budget.
+The scalar reference is 0.52% of peak — that gap is stage 02's budget, and the
+first withdrawal is made: `tc_gemm` runs the same shape at 80–84% of the
+single-thread peak (82.0–83.7 GFLOP/s across runs), 34x the reference it is
+gated against. What is left of the gap is threads — the chip peak is another
+4.5x — and the ops still on reference kernels, which is where the profile now
+points.
 
 **`tc-inspect`** — dumps a model's structure. Stage 01's first checkpoint.
 
@@ -139,6 +148,21 @@ and quick GELU, softmax, multi-head attention. They are the *definition* of each
 op — never optimized, never vectorized, never threaded — and every later kernel
 is checked against them. Gated against PyTorch golden vectors in
 `tests/fixtures/ops.gguf`, with a tolerance per op.
+
+**`gemm.c`** — stage 02 opens: the fp32 GEMM, NEON 4x4 register tile, sixteen
+independent accumulators so the FMA pipes run at throughput rather than
+latency, and a B-panel-outer loop order that streams the 16 MiB weight matrix
+from memory once instead of 65 times. Gated against `tc_ref_gemm` in
+`test_gemm` (41 checks: every tile/tail path, golden vectors, bit-stable
+reruns), tolerances ~10x the measured reassociation error. The reduction order
+of each output element is a fixed function of (M, N, K), so threading — when
+it lands — partitions elements, never K, and the bits cannot depend on thread
+count. The ViT forward's matmuls now run through it: `test_vit` went from
+67.5 s of user time to 2.8 s, the embedding norm moved in the 8th significant
+digit, and the cosine against PyTorch did not move at all (0.999999919). On an
+ISA without a written kernel it delegates to the reference — a "portable
+optimized" path nobody measured would be a claim, and this repo ships
+measurements.
 
 **`dequant.c`** — the seam between whatever type a file stores and the fp32 the
 kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
@@ -243,14 +267,20 @@ engine that starts from a file rather than a fixture.
 ```
 $ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm \
       --compare bioclip2-vit-l14-f16.gguf
-  320x240 RGB -> resize 298x224 -> crop 224        (1.6 ms)
-  embedding[768]  norm 46.252570                   (71.38 s, scalar, 1 thread)
+  320x240 RGB -> resize 298x224 -> crop 224        (0.9 ms)
+  embedding[768]  norm 46.252583                   (6.51 s, tc_gemm, 1 thread)
 
   the cost of that file's precision, on this image
     cosine      0.999999755
-    max |delta| 4.212e-03
+    max |delta| 4.207e-03
     norm ratio  0.999946
 ```
+
+The 6.51 s includes faulting the 1.1 GiB mapping in from disk; the compute is
+~2.9 s (`/usr/bin/time -p ./build/test_vit`, user). Before the stage-02 kernel
+this line read 71.38 s — and the f16 cost it exists to measure did not move
+with the kernel swap (cosine identical, max |Δ| 4.212e-3 → 4.207e-3), which is
+the point of gating kernels instead of trusting them.
 
 `--compare` exists because the accuracy gate runs against the **F32** export on
 purpose, so its tolerances mean "kernel bug" rather than "f16 rounding". That
@@ -271,8 +301,11 @@ round-trips the format through two independent implementations.
 - [x] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
 - [x] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference — 0.999999919
 - [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
-- [x] Measure the *other* roof too — 101.8 GFLOP/s on one thread, 471.3 on
+- [x] Measure the *other* roof too — 102.0 GFLOP/s on one thread, 456.8 on
       eight; `tc_ref_gemm` sits at 0.52% of it
+- [x] Spend the first of that budget: NEON 4x4-tile GEMM, gated against the
+      reference — 82–84 GFLOP/s, 80–84% of the one-thread peak, encode
+      67.5 s → 2.8 s with the cosine against PyTorch unmoved
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and
