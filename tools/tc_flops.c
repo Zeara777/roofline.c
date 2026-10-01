@@ -50,6 +50,7 @@
 #endif
 
 #include "arena.h"
+#include "gemm.h"
 #include "ops.h"
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -375,16 +376,32 @@ int main(int argc, char **argv)
             double g = flops / el / 1e9;
             if (g > best) best = g;
         }
-        printf("\n  %stc_ref_gemm — the engine's actual kernel%s\n", bold(), rst());
+        printf("\n  %stc_ref_gemm — the reference, the definition of the op%s\n", bold(), rst());
         printf("    [%d,%d] x [%d,%d]^T   %8.2f GFLOP/s   %s%.2f%% of peak%s\n",
                M, K, N, K, best, dim(), 100.0 * best / allc, rst());
         printf("    arithmetic intensity %.1f flops/byte %s(weights streamed once)%s\n",
                flops / ((double)N * (double)K * sizeof(float)),
                dim(), rst());
         printf("    %sScalar and unoptimized on purpose: it is the definition of the\n"
-               "    op, never optimized, and every fast kernel is checked against it.\n"
-               "    That gap is stage 02's budget, measured rather than assumed.%s\n",
+               "    op, never optimized, and every fast kernel is checked against it.%s\n",
                dim(), rst());
+        printf("    %schecksum %.6f%s\n", dim(), (double)C[0], rst());
+
+        /* The stage-02 kernel, against the same shape. It is gated for
+         * correctness by build/test_gemm; this only measures it. Compared to
+         * the single-thread peak because it is single-threaded. */
+        double bestf = 0.0;
+        for (unsigned long r = 0; r < 5; r++) {
+            double t0 = now();
+            tc_gemm(C, A, B, M, N, K, true);
+            double el = now() - t0;
+            double g = flops / el / 1e9;
+            if (g > bestf) bestf = g;
+        }
+        printf("\n  %stc_gemm — stage 02, NEON 4x4 tile, one thread%s\n", bold(), rst());
+        printf("    [%d,%d] x [%d,%d]^T   %8.2f GFLOP/s   %s%.1f%% of 1-thread peak, "
+               "%.1fx the reference%s\n",
+               M, K, N, K, bestf, dim(), 100.0 * bestf / one, bestf / best, rst());
         printf("    %schecksum %.6f%s\n", dim(), (double)C[0], rst());
         arena_destroy(&a);
     }
