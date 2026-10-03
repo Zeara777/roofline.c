@@ -7,7 +7,7 @@
  * kernel is from it, which is the number that decides whether optimizing is
  * worth anything.
  *
- *   tc-flops                 peak, then tc_ref_gemm against it
+ *   tc-flops                 peak, then each kernel against it
  *   tc-flops --no-kernel     peak only
  *
  * Two numbers come out, and they are not the same kind of thing:
@@ -51,6 +51,7 @@
 
 #include "arena.h"
 #include "gemm.h"
+#include "mha.h"
 #include "ops.h"
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -404,6 +405,70 @@ int main(int argc, char **argv)
                M, K, N, K, bestf, dim(), 100.0 * bestf / one, bestf / best, rst());
         printf("    %schecksum %.6f%s\n", dim(), (double)C[0], rst());
         arena_destroy(&a);
+
+        /* ---- attention, the forward's second line ----
+         * The profile that put this second is in mha.h. The shape is the
+         * ViT-L/14 forward's own, one layer of it: T=257, 16 heads of 64.
+         *
+         * flops = 4*D*T^2 per layer — two dot products of length head_dim for
+         * every (head, query, key) triple, one for the score and one for the
+         * value accumulation. The T*T exps are not flops and are not counted;
+         * they are a MEASURED 2.63 ns each and so a floor of 0.067 s per
+         * forward under any kernel that keeps libm's expf, which both of these
+         * do. Reported per forward as well as per second, because 24 layers of
+         * it is the number that competes with the matmuls' 1.89 s. */
+        const int Tq = 257, NH = 16, HD = 64, NL = 24;
+        const size_t Dq = (size_t)NH * (size_t)HD, nq = (size_t)Tq * Dq;
+        size_t mneed = 4u * nq * sizeof(float)
+                     + tc_mha_scratch_floats(Tq) * sizeof(float) + (1u << 20);
+        arena_t ma = arena_create(mneed, "mha");
+        if (!arena_ok(&ma)) { fprintf(stderr, "tc: cannot reserve %zu bytes\n", mneed); return 1; }
+        float *q = ARENA_ARRAY(&ma, float, nq);
+        float *k = ARENA_ARRAY(&ma, float, nq);
+        float *v = ARENA_ARRAY(&ma, float, nq);
+        float *o = ARENA_ARRAY(&ma, float, nq);
+        float *sc = ARENA_ARRAY(&ma, float, tc_mha_scratch_floats(Tq));
+        /* Bounded and varied: scores near zero would make every exp 1.0 and
+         * measure a softmax that never happens in a real forward. */
+        for (size_t i = 0; i < nq; i++) {
+            q[i] = (float)((i % 29) + 1) * 0.03f - 0.45f;
+            k[i] = (float)((i % 23) + 1) * 0.04f - 0.48f;
+            v[i] = (float)((i % 19) + 1) * 0.05f - 0.50f;
+        }
+
+        double mflops = 4.0 * (double)Dq * (double)Tq * (double)Tq;
+        double mbest = 0.0, mref_s = 0.0;
+        for (unsigned long r = 0; r < 3; r++) {
+            double t0 = now();
+            tc_ref_mha(o, q, k, v, Tq, NH, HD, sc);
+            double el = now() - t0;
+            double g = mflops / el / 1e9;
+            if (g > mbest) { mbest = g; mref_s = el; }
+        }
+        printf("\n  %stc_ref_mha — the reference, the definition of the op%s\n", bold(), rst());
+        printf("    T=%d, %d heads of %d   %8.2f GFLOP/s   %s%.2f%% of 1-thread peak%s\n",
+               Tq, NH, HD, mbest, dim(), 100.0 * mbest / one, rst());
+        printf("    %s%.3f s for %d layers — the forward's second line, after the matmuls%s\n",
+               dim(), mref_s * NL, NL, rst());
+        printf("    %schecksum %.6f%s\n", dim(), (double)o[0], rst());
+
+        double mfast = 0.0, mfast_s = 0.0;
+        for (unsigned long r = 0; r < 5; r++) {
+            double t0 = now();
+            tc_mha(o, q, k, v, Tq, NH, HD, sc);
+            double el = now() - t0;
+            double g = mflops / el / 1e9;
+            if (g > mfast) { mfast = g; mfast_s = el; }
+        }
+        printf("\n  %stc_mha — stage 02, 4-row strip, one thread%s\n", bold(), rst());
+        printf("    T=%d, %d heads of %d   %8.2f GFLOP/s   %s%.1f%% of 1-thread peak, "
+               "%.1fx the reference%s\n",
+               Tq, NH, HD, mfast, dim(), 100.0 * mfast / one, mfast / mbest, rst());
+        printf("    %s%.3f s for %d layers, of which %.3f s is expf that neither kernel "
+               "approximates%s\n", dim(), mfast_s * NL, NL,
+               2.63e-9 * (double)NH * (double)Tq * (double)Tq * (double)NL, rst());
+        printf("    %schecksum %.6f%s\n", dim(), (double)o[0], rst());
+        arena_destroy(&ma);
     }
 
     return 0;

@@ -2,6 +2,7 @@
 
 #include "dequant.h"
 #include "gemm.h"
+#include "mha.h"
 #include "ops.h"
 
 #include <stdio.h>
@@ -182,16 +183,23 @@ void tc_vit_free(tc_vit_t *m)
 
 /* ---------------------------------------------------------------- forward
  *
- * Matmuls go through the stage-02 kernel (gemm.h), which test_gemm gates
- * against the scalar reference; everything else — norms, GELU, attention —
- * is still the reference implementation, so that is where the next profile
- * will point. test_vit gates this whole forward against PyTorch either way. */
+ * Matmuls go through the stage-02 GEMM (gemm.h) and attention through the
+ * stage-02 attention kernel (mha.h), each gated against the scalar reference
+ * by its own test. Norms, GELU and the residual adds are still the reference:
+ * a MEASURED profile of the warm forward puts them at 2.6%, 1.0% and 0.2% of
+ * it, so that is where the next profile points, and it does not point hard.
+ * test_vit gates this whole forward against PyTorch either way. */
 
 size_t tc_vit_scratch_bytes(const tc_vit_t *m)
 {
     const size_t T = (size_t)m->n_token, D = (size_t)m->d_model, F = (size_t)m->d_ffn;
-    /* x, h, q, k, v, attn  (T*D each)  +  ffn (T*F)  +  softmax scratch (T) */
-    return (6 * T * D + T * F + T) * sizeof(float) + 8 * ARENA_DEFAULT_ALIGN;
+    /* x, h, q, k, v, attn (T*D each) + ffn (T*F) + the attention kernel's
+     * scratch, which is wider than the reference's T: it softmaxes a strip of
+     * query rows at a time (mha.h). Asked for rather than assumed, so that
+     * changing the strip height cannot silently overrun a caller's arena. */
+    return (6 * T * D + T * F) * sizeof(float)
+           + tc_mha_scratch_floats(m->n_token) * sizeof(float)
+           + 8 * ARENA_DEFAULT_ALIGN;
 }
 
 /* The conv is a matmul in disguise: with stride == kernel the patches do not
@@ -240,7 +248,7 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
     float *v    = ALLOC(T * D);
     float *attn = ALLOC(T * D);
     float *ffn  = ALLOC(T * F);
-    float *sm   = ALLOC(T);
+    float *sm   = ALLOC(tc_mha_scratch_floats(Ti));
 #undef ALLOC
     if (sm == NULL) {
         arena_release(scratch, mark);
@@ -283,7 +291,7 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
         tc_linear(k, h, b->qkv_w + 1 * blk, b->qkv_b + 1 * D, Ti, Di, Di);
         tc_linear(v, h, b->qkv_w + 2 * blk, b->qkv_b + 2 * D, Ti, Di, Di);
 
-        tc_ref_mha(attn, q, k, v, Ti, m->n_head, m->head_dim, sm);
+        tc_mha(attn, q, k, v, Ti, m->n_head, m->head_dim, sm);
         tc_linear(h, attn, b->out_w, b->out_b, Ti, Di, Di);
         tc_ref_add(x, x, h, T * D);
 
