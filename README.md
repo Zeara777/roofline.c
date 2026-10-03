@@ -98,6 +98,12 @@ $ ./build/tc-flops
     arithmetic intensity 128.5 flops/byte
   tc_gemm — stage 02, NEON 4x4 tile, one thread
     [257,1024] x [4096,1024]^T     82.01 GFLOP/s   80.4% of 1-thread peak, 34.2x the reference
+  tc_ref_mha — the reference, the definition of the op
+    T=257, 16 heads of 64            8.58 GFLOP/s   8.45% of 1-thread peak
+    0.757 s for 24 layers — the forward's second line, after the matmuls
+  tc_mha — stage 02, 4-row strip, one thread
+    T=257, 16 heads of 64           46.75 GFLOP/s   46.0% of 1-thread peak, 5.5x the reference
+    0.139 s for 24 layers, of which 0.067 s is expf that neither kernel approximates
 ```
 
 Two things settle there. The spec product for one P core — 4 FMA pipes ×
@@ -105,12 +111,26 @@ Two things settle there. The spec product for one P core — 4 FMA pipes ×
 which is unusually honest for a spec. And the encoder's matmul carries 128.5
 flops per byte against a ridge of ~7.5, so it sits ~17x to the *right* of the
 knee: **compute-bound at batch 1, measured on both axes rather than argued**.
-The scalar reference is 0.52% of peak — that gap is stage 02's budget, and the
-first withdrawal is made: `tc_gemm` runs the same shape at 80–84% of the
-single-thread peak (82.0–83.7 GFLOP/s across runs), 34x the reference it is
-gated against. What is left of the gap is threads — the chip peak is another
-4.5x — and the ops still on reference kernels, which is where the profile now
-points.
+The scalar reference is 0.52% of peak — that gap is stage 02's budget, and two
+withdrawals are made. `tc_gemm` runs the matmul shape at 80–84% of the
+single-thread peak (82.0–83.9 GFLOP/s across runs), 34x the reference it is
+gated against. That left attention as the forward's second line, which a
+profile then MEASURED rather than inferred — `sample` at 1 ms over a process
+that re-runs the forward, so the 1.2 GiB mapping is resident and the samples are
+compute and not page-fault stalls:
+
+| line | per forward | share | % of 1-thread peak |
+|---|---|---|---|
+| `tc_gemm` matmuls | 155.2 GFLOP @ 82 GFLOP/s = 1.89 s | 67% | 80–84% |
+| `tc_ref_mha` | 6.49 GFLOP @ 8.6 GFLOP/s = 0.76 s | 27% | 8.5% |
+| GELU (`erff`) | 0.07 s | 2.6% | — |
+| layernorm + adds | 0.04 s | 1.4% | — |
+
+So `tc_mha` is the second withdrawal: 46–47% of the one-thread peak, 5.5x the
+reference, and attention drops from 0.76 s to 0.14 s per forward — of which
+0.067 s is `expf`, now half the kernel and the floor under it. What is left of
+the gap is threads (the chip peak is another 4.5x), the quantized kernels, and
+a GELU and a layernorm that the same profile says are worth 4% together.
 
 **`tc-inspect`** — dumps a model's structure. Stage 01's first checkpoint.
 
@@ -163,6 +183,24 @@ digit, and the cosine against PyTorch did not move at all (0.999999919). On an
 ISA without a written kernel it delegates to the reference — a "portable
 optimized" path nobody measured would be a claim, and this repo ships
 measurements.
+
+**`mha.c`** — the second stage-02 kernel: bidirectional fp32 attention, written
+because a profile pointed at it and not because attention is the glamorous op.
+It softmaxes a **strip of four query rows at a time**, which is what makes the
+tiling pay: each key row loaded feeds four score accumulators, and each value
+row loaded feeds four output rows. Sixteen accumulators at both ends, for the
+reason `gemm.c` gives at more length. Gated against `tc_ref_mha` in `test_mha`
+(2793 checks: every strip and tail path, each of `head_dim`'s three walks,
+multi-head strides, golden vectors, bit-stable reruns, a scratch canary, and
+scores driven past fp32's exp range so a dropped max-subtraction fails outright
+rather than drifting). Its tolerance is **8e-7 absolute against a measured
+7.45e-8**, far tighter than the GEMM's, and that is a design property rather
+than luck: the softmax is computed in the reference's own order and precision,
+and the value accumulation sweeps keys ascending as the reference does, so the
+only reassociation in the kernel is in the score dot products. It needs more
+scratch than the reference — a strip, not a row — so it exposes
+`tc_mha_scratch_floats()` and the caller sizes its arena from that rather than
+assuming.
 
 **`dequant.c`** — the seam between whatever type a file stores and the fp32 the
 kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
@@ -267,20 +305,27 @@ engine that starts from a file rather than a fixture.
 ```
 $ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm \
       --compare bioclip2-vit-l14-f16.gguf
-  320x240 RGB -> resize 298x224 -> crop 224        (0.9 ms)
-  embedding[768]  norm 46.252583                   (6.51 s, tc_gemm, 1 thread)
+  320x240 RGB -> resize 298x224 -> crop 224        (1.4 ms)
+  embedding[768]  norm 46.252588                   (4.48 s, tc_gemm + tc_mha, 1 thread)
 
   the cost of that file's precision, on this image
     cosine      0.999999755
-    max |delta| 4.207e-03
+    max |delta| 4.204e-03
     norm ratio  0.999946
 ```
 
-The 6.51 s includes faulting the 1.1 GiB mapping in from disk; the compute is
-~2.9 s (`/usr/bin/time -p ./build/test_vit`, user). Before the stage-02 kernel
-this line read 71.38 s — and the f16 cost it exists to measure did not move
-with the kernel swap (cosine identical, max |Δ| 4.212e-3 → 4.207e-3), which is
-the point of gating kernels instead of trusting them.
+That 4.48 s is mostly **not compute**: it includes faulting the 1.1 GiB mapping
+in from disk, and on an 8 GiB machine it varies run to run (4.5–6.7 s observed)
+because the pages do not all stay resident. The compute is the stable number —
+**2.19–2.21 s** (`/usr/bin/time -p ./build/test_vit`, user), from 2.88 s before
+`tc_mha` and 67.5 s before either stage-02 kernel.
+
+The f16 cost this comparison exists to measure has now survived **two** kernel
+swaps without moving: cosine identical at 0.999999755 both times, max |Δ|
+4.212e-3 → 4.207e-3 → 4.204e-3 across scalar, `tc_gemm`, and `tc_gemm + tc_mha`.
+That is the point of gating kernels instead of trusting them — the f16 cost is a
+property of the weights, and it stayed one while the kernels under it changed by
+34x and 5.5x.
 
 `--compare` exists because the accuracy gate runs against the **F32** export on
 purpose, so its tolerances mean "kernel bug" rather than "f16 rounding". That
@@ -306,6 +351,11 @@ round-trips the format through two independent implementations.
 - [x] Spend the first of that budget: NEON 4x4-tile GEMM, gated against the
       reference — 82–84 GFLOP/s, 80–84% of the one-thread peak, encode
       67.5 s → 2.8 s with the cosine against PyTorch unmoved
+- [x] Profile before guessing what is next — `sample` over a warm forward put
+      attention at 27% of it and nothing else above 3%
+- [x] Spend the second: a 4-row-strip NEON attention kernel, gated against the
+      reference at 8e-7 — 46–47% of the one-thread peak, 5.5x the reference,
+      forward 2.88 s → 2.21 s, cosine against PyTorch again unmoved
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and

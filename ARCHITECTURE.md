@@ -163,6 +163,7 @@ mark is reported rather than guessed.
 | `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
 | `gemm` stage-02 kernel | **built**, 41 checks against the reference; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; the ViT forward's matmuls run through it |
 | `quant/` dequant | **built** for F32 (zero-copy) and F16; quantized types next |
+| `mha` stage-02 kernel | **built**, 2793 checks against the reference; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; the ViT forward's attention runs through it |
 | `models/vit` | **built**, 25 checks; fp32 embedding cosine 0.999999919 vs PyTorch |
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
@@ -174,19 +175,27 @@ mark is reported rather than guessed.
 | Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
 
-Every check count above is what `make` printed on 2026-09-30. The scalar ViT
+Every check count above is what `make` printed on 2026-10-03. The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —
 which against the ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from
 the shapes) is ≈2.4 GFLOP/s, far below any roof. That was the reference
 kernels doing their job — being obviously correct — and it is the measurement
 that said kernel work pays for the encoder. With the stage-02 GEMM carrying
-the matmuls the same three-run measurement is **2.81–2.89 s**, a 23x, with the
-embedding cosine against PyTorch unchanged at 0.999999919. The remaining time
-is mostly the ops still on reference kernels — attention, norms, GELU — plus
-the one thread the kernel still runs on; both are stage-02 work ahead. Use
-user time, not wall time: wall time also counts any time the machine spends
-asleep.
+the matmuls the same three-run measurement was **2.81–2.89 s**, a 23x; with
+`tc_mha` carrying attention as well it is **2.19–2.21 s**, a 31x, and the
+embedding cosine against PyTorch is still 0.999999919.
+
+What is left is no longer guesswork. A 1 ms `sample` profile over a forward
+re-run in one process — so the 1.2 GiB mapping is resident and the samples are
+compute rather than page-fault stalls — now splits as: matmuls 1.89 s (67%),
+attention 0.14 s, GELU's `erff` 0.07 s, layernorm and the residual adds 0.04 s.
+The one thread is the big remaining multiple (the chip peak is a measured
+4.3–4.5x one core); the ops still on reference kernels are worth ~4% together,
+so they are no longer the place to look. Use user time, not wall time: wall
+time also counts any time the machine spends asleep, and on 8 GiB it counts
+re-faulting a mapping that did not stay resident — both were visible in this
+session's measurements.
 
 The GGUF reader's correctness argument is worth recording: across 292 tensors of
 a real Llama-3.1-8B Q4_K_M file, tensor payloads tile the data section exactly —

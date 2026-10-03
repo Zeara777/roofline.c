@@ -165,7 +165,8 @@ int main(int argc, char **argv)
            dim(), probe.weight_bytes ? "  (f16 -> fp32)" : "  (fp32, zero-copy)", rst());
 
     float *emb = ARENA_ARRAY(&io, float, probe.d_out);
-    printf("  encoding, tc_gemm matmuls + reference ops, single-threaded...\n");
+    printf("  encoding, tc_gemm matmuls + tc_mha attention + reference\n"
+           "  norms and GELU, single-threaded...\n");
     fflush(stdout);
     double t0 = now_s();
     if (!tc_vit_encode(&probe, px, emb, &scratch, NULL, NULL)) {

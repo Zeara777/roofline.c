@@ -93,12 +93,17 @@ static void cmp(const char *what, const float *got, const float *want_,
  * not a round number chosen to pass. A real kernel bug is never a factor of
  * ten out, it is a factor of everything, so 10x leaves no room to hide one.
  *
- * The measured values, for whoever has to move these later. Two kernels have
+ * The measured values, for whoever has to move these later. Two kernel sets
  * run this forward, and the bound covers the larger of each pair, because an
- * ISA without a stage-02 kernel still runs the scalar path:
- *   scalar   ln_pre 3.8e-6   blk0 1.3e-5   blk_last 4.7e-4   ln_post 3.5e-4   emb 2.5e-5
- *   tc_gemm  ln_pre 1.5e-5   blk0 1.1e-5   blk_last 7.0e-4   ln_post 3.7e-4   emb 6.5e-5
- * The cosine did not move: 0.999999919 under both.
+ * ISA without the stage-02 kernels still runs the scalar path for both:
+ *   scalar    ln_pre 3.8e-6   blk0 1.3e-5   blk_last 4.7e-4   ln_post 3.5e-4   emb 2.5e-5
+ *   stage 02  ln_pre 1.5e-5   blk0 1.1e-5   blk_last 6.9e-4   ln_post 3.2e-4   emb 6.5e-5
+ * where "stage 02" is tc_gemm + tc_mha. Adding tc_mha to the pair did not move
+ * a bound: blk_last and ln_post came DOWN slightly (7.0e-4 and 3.7e-4 with the
+ * reference attention), which is what the kernel's design predicts — its
+ * softmax is computed in the reference's own order, so the only error it adds
+ * over the reference is in the score dot products, and that is ~1 ulp.
+ * The cosine did not move either: 0.999999919 under both.
  *
  * ⚠️ Cross-ISA: clang contracts a*b+c into an FMA where the hardware has one,
  * so x86-without-FMA and arm64 do not produce bit-identical results. That
@@ -184,7 +189,8 @@ int main(void)
     CHECK(emb != NULL);
     if (emb == NULL) return 1;
 
-    printf("   encoding (tc_gemm matmuls, reference everything else, one image)...\n");
+    printf("   encoding (tc_gemm matmuls, tc_mha attention, reference norms"
+           " and GELU, one image)...\n");
     CHECK(tc_vit_encode(&m, px, emb, &scratch, check_tap, NULL));
 
     /* Cosine against the normalized reference. This is the number that
