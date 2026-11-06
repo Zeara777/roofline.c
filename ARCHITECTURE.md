@@ -35,7 +35,10 @@ loop entirely.
 so a reduction that splits differently across 4 and 8 threads produces different
 bits. Every reduction here uses a fixed, thread-count-independent order. This
 costs a little performance and buys the ability to regression-test accuracy at
-all — without it, "did this kernel change the output?" is unanswerable.
+all — without it, "did this kernel change the output?" is unanswerable. Since
+2026-11-06 the threads exist (`src/pool.c`) and the rule is gated rather than
+promised: `test_gemm`, `test_mha` and `test_vit` run on pools of several sizes
+and `memcmp` the result against one thread.
 
 **Measure, do not claim.** Every performance number in this repository is
 reproducible from a command in it, or it is labelled a target.
@@ -161,10 +164,11 @@ mark is reported rather than guessed.
 | `core/arena` | **built**, 54 checks, clean under ASAN+UBSan |
 | `io/gguf` | **built**, 71 checks, verified against a 4.58 GiB model |
 | `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
-| `gemm` stage-02 kernel | **built**, 41 checks against the reference; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; the ViT forward's matmuls run through it |
+| `core/pool` threading | **built**, 135 checks and clean under TSAN; chunks claimed from an atomic counter (4 P + 4 E cores), 2 µs per dispatch MEASURED; NULL means "run inline" |
+| `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 375.3 GFLOP/s on 8 threads = 85.6% of the same-run 8-thread peak; the ViT forward's matmuls run through it |
 | `quant/` dequant | **built** for F32 (zero-copy) and F16; quantized types next |
-| `mha` stage-02 kernel | **built**, 2793 checks against the reference; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; the ViT forward's attention runs through it |
-| `models/vit` | **built**, 25 checks; fp32 embedding cosine 0.999999919 vs PyTorch |
+| `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; 187.2 GFLOP/s on 8 threads = 42.7% of the same-run 8-thread peak; the ViT forward's attention runs through it |
+| `models/vit` | **built**, 42 checks; fp32 embedding cosine 0.999999919 vs PyTorch; five taps and the embedding bit-identical between one thread and a pool of every CPU |
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | `tc-flops` | **built**; fp32 peak 100.2–102.0 GFLOP/s /thread, 433.9–456.8 /chip over runs; ridge ~7.0–7.4 flops/byte |
@@ -175,7 +179,7 @@ mark is reported rather than guessed.
 | Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
 
-Every check count above is what `make` printed on 2026-10-03. The scalar ViT
+Every check count above is what `make` printed on 2026-11-06. The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —
 which against the ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from
@@ -188,14 +192,22 @@ embedding cosine against PyTorch is still 0.999999919.
 
 What is left is no longer guesswork. A 1 ms `sample` profile over a forward
 re-run in one process — so the 1.2 GiB mapping is resident and the samples are
-compute rather than page-fault stalls — now splits as: matmuls 1.89 s (67%),
-attention 0.14 s, GELU's `erff` 0.07 s, layernorm and the residual adds 0.04 s.
-The one thread is the big remaining multiple (the chip peak is a measured
-4.3–4.5x one core); the ops still on reference kernels are worth ~4% together,
-so they are no longer the place to look. Use user time, not wall time: wall
-time also counts any time the machine spends asleep, and on 8 GiB it counts
-re-faulting a mapping that did not stay resident — both were visible in this
-session's measurements.
+compute rather than page-fault stalls — split the one-thread forward as:
+matmuls 1.89 s (67%), attention 0.14 s, GELU's `erff` 0.07 s, layernorm and the
+residual adds 0.04 s. The one thread was the big remaining multiple (the chip
+peak is a measured 4.3–4.5x one core), and on 2026-11-06 it was spent:
+`src/pool.c` runs both kernels on all eight cores and the forward is
+**0.55–0.59 s** (best of 7 and of 39 resident forwards, `tc-encode --repeat`),
+a 4.1x, with the bits unchanged. The same profile on the eight-thread forward
+then showed the reference norms, GELU and adds at 16–18% of its *wall* time —
+seven workers asleep while one thread ran them — so they now run on the pool
+too, as the reference kernels called on row ranges; that took the forward from
+0.65 to 0.55 s. What remains is the quantized kernels. Use user time, not wall
+time, for single-thread work: wall time also counts any time the machine spends
+asleep, and on 8 GiB it counts re-faulting a mapping that did not stay
+resident — both were visible in these measurements. For the pool, wall time is
+the metric and CPU time beside it says what the parallelism actually was
+(7.0–7.3x of CPU for a 4.1x wall speedup: the efficiency cores and the spin).
 
 The GGUF reader's correctness argument is worth recording: across 292 tensors of
 a real Llama-3.1-8B Q4_K_M file, tensor payloads tile the data section exactly —

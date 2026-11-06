@@ -19,8 +19,9 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
     (BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU) is deferred
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
-                                                    ← opened: NEON fp32 GEMM at
-    80% of the single-thread roof; quantized kernels and threads next
+                                                    ← opened: NEON GEMM and
+    attention at 80% / 45% of the one-thread roof, now on all eight cores with
+    the bits unchanged (encode 2.28 s → 0.55 s); quantized kernels next
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
 05  training in C — every backward pass derived by hand   (companion binary)
@@ -34,6 +35,7 @@ make tools      # just the binaries
 make test       # just the tests
 make STRICT=1   # add -Wconversion -Wsign-conversion -Wdouble-promotion
 make ASAN=1     # address + UB sanitizers (use for tests, never benchmarks)
+make TSAN=1 test # ThreadSanitizer: the gate for the pool and the kernels on it
 make bandwidth  # measure memory bandwidth, the roofline's denominator
 make disk       # just the disk guard
 ```
@@ -61,8 +63,9 @@ before every `make test` and, via a `SessionStart` hook in
 `.claude/settings.json`, at the start of every session. Thresholds are
 `ROOFLINE_DISK_FAIL_GIB` (default 5) and `ROOFLINE_DISK_WARN_GIB` (default 15).
 
-C11, no dependencies beyond libc. Clean under `-Wall -Wextra -Wpedantic`, under
-`STRICT=1`, and under ASAN+UBSan.
+C11, no dependencies beyond libc (pthreads live there on both targets). Clean
+under `-Wall -Wextra -Wpedantic`, under `STRICT=1`, under ASAN+UBSan, and under
+TSAN.
 
 Binaries are prefixed `tc-` — transformer-in-C — (`tc-inspect`,
 `tc-bandwidth`, later `tc-quant`, `tc-serve`). Deliberately never a bare `tc`: that is iproute2's
@@ -98,13 +101,24 @@ $ ./build/tc-flops
     arithmetic intensity 128.5 flops/byte
   tc_gemm — stage 02, NEON 4x4 tile, one thread
     [257,1024] x [4096,1024]^T     82.01 GFLOP/s   80.4% of 1-thread peak, 34.2x the reference
+  tc_pool — 8 threads, one job of 8 empty chunks
+    2.00 us per dispatch   (a ViT-L forward dispatches ~170 of them)
+  tc_gemm — the same kernel, 8 threads
+    [257,1024] x [4096,1024]^T    375.33 GFLOP/s   85.6% of 8-thread peak, 4.58x one thread
   tc_ref_mha — the reference, the definition of the op
     T=257, 16 heads of 64            8.58 GFLOP/s   8.45% of 1-thread peak
     0.757 s for 24 layers — the forward's second line, after the matmuls
   tc_mha — stage 02, 4-row strip, one thread
     T=257, 16 heads of 64           46.75 GFLOP/s   46.0% of 1-thread peak, 5.5x the reference
     0.139 s for 24 layers, of which 0.067 s is expf that neither kernel approximates
+  tc_mha — the same kernel, 8 threads
+    T=257, 16 heads of 64          187.22 GFLOP/s   42.7% of 8-thread peak, 4.19x one thread
+    0.035 s for 24 layers
 ```
+
+(The one-thread lines are the 2026-10-03 run; the pool lines are 2026-11-06,
+when the same-run peaks were 100.4 / 438.4 GFLOP/s on a loaded machine. Every
+figure is one `make flops` away.)
 
 Two things settle there. The spec product for one P core — 4 FMA pipes ×
 3.2 GHz × 4 lanes × 2 — turns out to be within 0.6% of what the machine does,
@@ -128,9 +142,21 @@ compute and not page-fault stalls:
 
 So `tc_mha` is the second withdrawal: 46–47% of the one-thread peak, 5.5x the
 reference, and attention drops from 0.76 s to 0.14 s per forward — of which
-0.067 s is `expf`, now half the kernel and the floor under it. What is left of
-the gap is threads (the chip peak is another 4.5x), the quantized kernels, and
-a GELU and a layernorm that the same profile says are worth 4% together.
+0.067 s is `expf`, now half the kernel and the floor under it.
+
+The third withdrawal is the other seven cores. `src/pool.c` runs both kernels
+on a pool of threads that *claim* chunks rather than being assigned them — this
+chip has four fast cores and four slow ones, and a fast core should simply take
+more — and the chunks partition output elements, never a reduction, so the bits
+are the same on one thread and on eight. `tc_gemm` reaches 85.6% of the
+8-thread peak (4.58x one thread), `tc_mha` 42.7% (4.19x), and the forward goes
+**2.28 s → 0.55 s** on this M1 with every tap and the embedding memcmp-identical
+to the single-thread run (`test_vit` gates that). The norms, GELU and residual
+adds are still the reference kernels, called unchanged on row ranges across the
+same pool: a profile of the eight-thread forward put them at 16–18% of its wall
+time, with seven workers asleep while the caller ran them, and that measurement
+is why ops worth 4% of a one-thread forward were worth touching. What is left of
+the gap is the quantized kernels — the stage's actual point.
 
 **`tc-inspect`** — dumps a model's structure. Stage 01's first checkpoint.
 
@@ -173,11 +199,12 @@ is checked against them. Gated against PyTorch golden vectors in
 independent accumulators so the FMA pipes run at throughput rather than
 latency, and a B-panel-outer loop order that streams the 16 MiB weight matrix
 from memory once instead of 65 times. Gated against `tc_ref_gemm` in
-`test_gemm` (41 checks: every tile/tail path, golden vectors, bit-stable
-reruns), tolerances ~10x the measured reassociation error. The reduction order
-of each output element is a fixed function of (M, N, K), so threading — when
-it lands — partitions elements, never K, and the bits cannot depend on thread
-count. The ViT forward's matmuls now run through it: `test_vit` went from
+`test_gemm` (158 checks: every tile/tail path, golden vectors, bit-stable
+reruns, and the same bits on pools of 2, 3 and 8 threads), tolerances ~10x the
+measured reassociation error. The reduction order of each output element is a
+fixed function of (M, N, K), so threading partitions 4-column panels of C,
+never K, and the bits cannot depend on thread count — `memcmp` is the gate,
+not a tolerance. The ViT forward's matmuls run through it: `test_vit` went from
 67.5 s of user time to 2.8 s, the embedding norm moved in the 8th significant
 digit, and the cosine against PyTorch did not move at all (0.999999919). On an
 ISA without a written kernel it delegates to the reference — a "portable
@@ -190,17 +217,37 @@ It softmaxes a **strip of four query rows at a time**, which is what makes the
 tiling pay: each key row loaded feeds four score accumulators, and each value
 row loaded feeds four output rows. Sixteen accumulators at both ends, for the
 reason `gemm.c` gives at more length. Gated against `tc_ref_mha` in `test_mha`
-(2793 checks: every strip and tail path, each of `head_dim`'s three walks,
-multi-head strides, golden vectors, bit-stable reruns, a scratch canary, and
-scores driven past fp32's exp range so a dropped max-subtraction fails outright
-rather than drifting). Its tolerance is **8e-7 absolute against a measured
+(3667 checks: every strip and tail path, each of `head_dim`'s three walks,
+multi-head strides, golden vectors, bit-stable reruns, a scratch canary, the
+same bits on pools of 2, 3 and 8 threads with the canary past each pool's
+scratch intact, and scores driven past fp32's exp range so a dropped
+max-subtraction fails outright rather than drifting). Its tolerance is **8e-7 absolute against a measured
 7.45e-8**, far tighter than the GEMM's, and that is a design property rather
 than luck: the softmax is computed in the reference's own order and precision,
 and the value accumulation sweeps keys ascending as the reference does, so the
 only reassociation in the kernel is in the score dot products. It needs more
-scratch than the reference — a strip, not a row — so it exposes
-`tc_mha_scratch_floats()` and the caller sizes its arena from that rather than
-assuming.
+scratch than the reference — a strip per thread, not a row — so it exposes
+`tc_mha_scratch_floats(T, n_threads)` and the caller sizes its arena from that
+rather than assuming.
+
+**`pool.c`** — the threading layer: workers that run one job at a time, split
+into chunks any thread may claim from an atomic counter. Claimed, not assigned,
+because the M1 has four performance and four efficiency cores and the kernels
+run several times faster on the former; a static split would leave the fast
+cores idle while the slow ones finished. The result is still deterministic —
+only the timing is not — because every kernel on it partitions output elements
+and never a reduction, which is what ARCHITECTURE.md §1 was written to allow.
+Workers spin on a generation counter for ~100 µs between jobs and then sleep on
+a condition variable, so an idle pool costs nothing; the caller takes the
+mutex on every dispatch so a wake can never be lost between a worker's check
+and its wait, and waits for every worker to check in before returning, which
+is what makes the next job's fields safe to write. A dispatch of eight empty
+chunks is a MEASURED 2 µs. `NULL` is a valid pool everywhere one is accepted
+and means "run inline": every kernel's single-thread path *is* its threaded
+path with one claimant, not a second code path. Gated by `test_pool` (every
+chunk once, results visible, tids in range, the sleep/wake path exercised) and
+by `make TSAN=1 test`, which sees the orderings a passing run merely got lucky
+on.
 
 **`dequant.c`** — the seam between whatever type a file stores and the fp32 the
 kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
@@ -210,7 +257,10 @@ signature.
 **`vit.c`** — the CLIP vision transformer forward pass, end to end: patch embed,
 24 pre-LN blocks, CLS pooling, projection. On BioCLIP-2 (ViT-L/14) the
 embedding's cosine against PyTorch is **0.999999919** in fp32, gated at five
-taps. The architecture — activation, pooling, LayerScale, eps, tensor order —
+taps, and on a pool of every CPU the five taps and the embedding are gated
+bit-identical to the single-thread run. The ops still on reference kernels —
+norms, GELU, the residual adds — are called unchanged on row ranges, one per
+pool chunk; no reduction crosses a row, so that cannot move a bit either. The architecture — activation, pooling, LayerScale, eps, tensor order —
 was probed off the checkpoint, and the loader refuses a file that does not
 record it.
 
@@ -303,22 +353,37 @@ against them byte for byte rather than against a hand-written 2x2.
 engine that starts from a file rather than a fixture.
 
 ```
+$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --repeat=8
+  320x240 RGB -> resize 298x224 -> crop 224        (1.4 ms)
+  encoding, tc_gemm matmuls + tc_mha attention on 8 threads, reference norms and GELU...
+  embedding[768]  norm 46.252588  (0.96 s wall, 4.15 s cpu — the first forward faults the mapping in)
+  7 more forwards: 0.594 s best (4.15 s cpu, 7.0x), 0.727 s worst, all bit-identical
+
+$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --threads=1 --repeat=8
+  7 more forwards: 2.276 s best (2.27 s cpu, 1.0x), 5.306 s worst, all bit-identical
+
 $ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm \
       --compare bioclip2-vit-l14-f16.gguf
-  320x240 RGB -> resize 298x224 -> crop 224        (1.4 ms)
-  embedding[768]  norm 46.252588                   (4.48 s, tc_gemm + tc_mha, 1 thread)
-
   the cost of that file's precision, on this image
     cosine      0.999999755
     max |delta| 4.204e-03
     norm ratio  0.999946
 ```
 
-That 4.48 s is mostly **not compute**: it includes faulting the 1.1 GiB mapping
-in from disk, and on an 8 GiB machine it varies run to run (4.5–6.7 s observed)
-because the pages do not all stay resident. The compute is the stable number —
-**2.19–2.21 s** (`/usr/bin/time -p ./build/test_vit`, user), from 2.88 s before
-`tc_mha` and 67.5 s before either stage-02 kernel.
+The first forward is mostly **not compute**: it faults the 1.1 GiB mapping in
+from disk, and on an 8 GiB machine that varies run to run because the pages do
+not all stay resident — which is what `--repeat` is for, and why the "worst"
+column exists. CPU time is printed beside wall time because the two disagree
+here for reasons that look alike from outside: a mapping that did not stay
+resident, or a thread the OS parked under load (the 5.3 s worst above is one of
+those; its CPU time was 2.3 s). With a pool the ratio is also the parallelism
+achieved — 7.0x of CPU for a 3.8x wall speedup, the difference being the four
+efficiency cores burning seconds for less work, and the workers' spin. The
+compute figures, MEASURED 2026-11-06: **2.28 s on one thread, 0.55–0.59 s on
+eight** (best of 7 and of 39 resident forwards), from 2.88 s before `tc_mha`
+and 67.5 s before any stage-02 kernel. The embedding's bits were identical
+across every forward of every run, which the tool checks and would refuse to
+print otherwise.
 
 The f16 cost this comparison exists to measure has now survived **two** kernel
 swaps without moving: cosine identical at 0.999999755 both times, max |Δ|
@@ -356,6 +421,12 @@ round-trips the format through two independent implementations.
 - [x] Spend the second: a 4-row-strip NEON attention kernel, gated against the
       reference at 8e-7 — 46–47% of the one-thread peak, 5.5x the reference,
       forward 2.88 s → 2.21 s, cosine against PyTorch again unmoved
+- [x] Spend the third: a thread pool with claimed chunks, both kernels and the
+      row-wise reference ops on it — `tc_gemm` at 85.6% of the 8-thread peak,
+      forward 2.28 s → 0.55 s, every tap and the embedding memcmp-identical to
+      one thread, TSAN clean
+- [ ] Quantized kernels: Q8_0 / Q4_K dot products that consume the blocks
+      directly — the stage's actual point
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and

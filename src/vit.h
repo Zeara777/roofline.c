@@ -28,6 +28,7 @@
 
 #include "arena.h"
 #include "gguf.h"
+#include "pool.h"
 
 /* Weight layouts below are PyTorch's, used exactly as stored — see ops.h.
  * "[out, in]" means an nn.Linear weight, consumed by tc_ref_linear directly. */
@@ -76,11 +77,14 @@ typedef void (*tc_vit_tap_fn)(void *ud, const char *name,
  * preprocessing is deliberately not done here, so a fixture can be fed in
  * unchanged and a preprocessing bug can never be mistaken for a kernel bug.
  * `out` receives d_out floats, unnormalized. `scratch` is used and released.
- * `tap` may be NULL. */
+ * `pool` may be NULL (one thread); the bits of `out` and of every tap do not
+ * depend on it — ARCHITECTURE.md §1, gated by test_vit. `tap` may be NULL. */
 bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
-                   arena_t *scratch, tc_vit_tap_fn tap, void *ud);
+                   arena_t *scratch, tc_pool_t *pool,
+                   tc_vit_tap_fn tap, void *ud);
 
-/* Activations for one image, in bytes — what tc_vit_encode needs from scratch. */
-size_t tc_vit_scratch_bytes(const tc_vit_t *m);
+/* Activations for one image on n_threads threads, in bytes — what
+ * tc_vit_encode needs from scratch with a pool of that size (1 for NULL). */
+size_t tc_vit_scratch_bytes(const tc_vit_t *m, int n_threads);
 
 #endif /* TC_VIT_H */
