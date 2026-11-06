@@ -23,6 +23,11 @@
  * tolerance ever has to be loosened, the thing to look for is a phase that
  * stopped matching the reference's order, not a rounding surplus.
  *
+ * Threads are gated more strictly than that: on a pool of 2, 3 and 8 threads
+ * the kernel must give the SAME BITS as on none, every shape, with the
+ * canary past each pool's scratch intact — the only tolerance ARCHITECTURE.md
+ * §1 admits.
+ *
  * Tolerances are ~10x the error MEASURED on arm64, not round numbers. Worst
  * measured over every shape below: 7.45e-8 abs (T64 H8 HD64) — one or two ulp
  * of an output of magnitude ~1 — so atol is 8e-7. ABSOLUTE ERROR IS THE
@@ -40,12 +45,19 @@
 #include "gguf.h"
 #include "mha.h"
 #include "ops.h"
+#include "pool.h"
 
 #include <math.h>
 #include <stdint.h>
 
 static gguf_t G;
 static arena_t A;
+
+/* As in test_gemm.c: the smallest pool that threads, an odd one, and this
+ * machine's CPU count — more claimants than a T=1 shape has chunks. */
+static const int POOL_SIZES[] = { 2, 3, 8 };
+#define N_POOLS (int)(sizeof POOL_SIZES / sizeof POOL_SIZES[0])
+static tc_pool_t *POOLS[N_POOLS];
 
 /* xorshift32, fixed seed: varied signs and magnitudes, same bits every run. */
 static uint32_t rng_state = 0x9E3779B9u;
@@ -107,6 +119,11 @@ int main(void)
 {
     A = arena_create(96u << 20, "test-mha");
     CHECK(arena_ok(&A));
+    for (int i = 0; i < N_POOLS; i++) {
+        POOLS[i] = tc_pool_create(POOL_SIZES[i]);
+        CHECK(POOLS[i] != NULL);
+        if (POOLS[i] == NULL) return 1;
+    }
     if (!gguf_open(&G, "tests/fixtures/ops.gguf", &A)) {
         fprintf(stderr, "  %s\n  (run: .venv/bin/python tools/gen_op_fixtures.py)\n", G.err);
         return 1;
@@ -123,8 +140,8 @@ int main(void)
         const size_t n = (size_t)Tn * (size_t)H * (size_t)HD;
         float *out = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
         float *scr = (float *)arena_alloc_or_die(&A,
-                         tc_mha_scratch_floats(Tn) * sizeof(float), 64);
-        tc_mha(out, TN("mha.q"), TN("mha.k"), TN("mha.v"), Tn, H, HD, scr);
+                         tc_mha_scratch_floats(Tn, 1) * sizeof(float), 64);
+        tc_mha(out, TN("mha.q"), TN("mha.k"), TN("mha.v"), Tn, H, HD, scr, NULL);
         cmp("golden mha", out, TN("mha.out"), n, 1e-5f, 1e-5f);
     }
 
@@ -154,7 +171,7 @@ int main(void)
         /* 16 floats of canary past what the kernel is allowed to touch: the
          * scratch contract is wider than the reference's and a kernel that
          * quietly needed more would otherwise corrupt a caller's arena. */
-        const size_t need = tc_mha_scratch_floats(Tn);
+        const size_t need = tc_mha_scratch_floats(Tn, 1);
         float *sfst = (float *)arena_alloc_or_die(&A, (need + 16) * sizeof(float), 64);
         fill(q, n);
         fill(k, n);
@@ -162,7 +179,7 @@ int main(void)
         for (size_t j = 0; j < 16; j++) sfst[need + j] = -7.5f;
 
         tc_ref_mha(orf, q, k, v, Tn, H, HD, sref);
-        tc_mha(ofs, q, k, v, Tn, H, HD, sfst);
+        tc_mha(ofs, q, k, v, Tn, H, HD, sfst, NULL);
 
         char what[64];
         snprintf(what, sizeof what, "vs ref T%d H%d HD%d", Tn, H, HD);
@@ -174,8 +191,23 @@ int main(void)
          * must be too — this is the property threading must not break */
         if (Tn == 257 || Tn == 17) {
             float *o2 = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
-            tc_mha(o2, q, k, v, Tn, H, HD, sfst);
+            tc_mha(o2, q, k, v, Tn, H, HD, sfst, NULL);
             CHECK(memcmp(ofs, o2, n * sizeof(float)) == 0);
+        }
+
+        /* ...and the same bits on a pool of any size, each thread in its own
+         * slice of a scratch sized for that pool, with a canary past the
+         * whole of it. Output poisoned first so an unrun chunk fails too. */
+        for (int pi = 0; pi < N_POOLS; pi++) {
+            const size_t needp = tc_mha_scratch_floats(Tn, POOL_SIZES[pi]);
+            CHECK_EQ_U(needp, need * (size_t)POOL_SIZES[pi]);
+            float *op = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
+            float *sp = (float *)arena_alloc_or_die(&A, (needp + 16) * sizeof(float), 64);
+            for (size_t j = 0; j < n; j++) op[j] = -12345.0f;
+            for (size_t j = 0; j < 16; j++) sp[needp + j] = -7.5f;
+            tc_mha(op, q, k, v, Tn, H, HD, sp, POOLS[pi]);
+            CHECK(memcmp(ofs, op, n * sizeof(float)) == 0);
+            for (size_t j = 0; j < 16; j++) CHECK(sp[needp + j] == -7.5f);
         }
         arena_release(&A, mark);
     }
@@ -193,11 +225,11 @@ int main(void)
         float *v = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
         float *o = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
         float *s = (float *)arena_alloc_or_die(&A,
-                       tc_mha_scratch_floats(Tn) * sizeof(float), 64);
+                       tc_mha_scratch_floats(Tn, 1) * sizeof(float), 64);
         fill(q, n);
         fill(k, n);
         fill(v, n);
-        tc_mha(o, q, k, v, Tn, H, HD, s);
+        tc_mha(o, q, k, v, Tn, H, HD, s, NULL);
         for (int h = 0; h < H; h++)
             for (int d = 0; d < HD; d++) {
                 const size_t col = (size_t)h * (size_t)HD + (size_t)d;
@@ -229,14 +261,14 @@ int main(void)
         float *o = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
         float *sr = (float *)arena_alloc_or_die(&A, (size_t)Tn * sizeof(float), 64);
         float *sf = (float *)arena_alloc_or_die(&A,
-                        tc_mha_scratch_floats(Tn) * sizeof(float), 64);
+                        tc_mha_scratch_floats(Tn, 1) * sizeof(float), 64);
         float *orr = (float *)arena_alloc_or_die(&A, n * sizeof(float), 64);
         fill(q, n);
         fill(k, n);
         fill(v, n);
         for (size_t j = 0; j < n; j++) { q[j] *= 60.0f; k[j] *= 60.0f; }
         tc_ref_mha(orr, q, k, v, Tn, H, HD, sr);
-        tc_mha(o, q, k, v, Tn, H, HD, sf);
+        tc_mha(o, q, k, v, Tn, H, HD, sf, NULL);
         for (size_t j = 0; j < n; j++) CHECK(isfinite(o[j]));
         cmp("saturating scores", o, orr, n, 8e-7f, 1e-5f);
         arena_release(&A, mark);
@@ -261,14 +293,21 @@ int main(void)
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 16; j++) { orr[j] = 3.0f; ofs[j] = 3.0f; }
             tc_ref_mha(orr, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s);
-            tc_mha(ofs, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s);
+            tc_mha(ofs, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s, NULL);
+            CHECK(memcmp(orr, ofs, sizeof orr) == 0);
+            tc_mha(ofs, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s, POOLS[N_POOLS - 1]);
             CHECK(memcmp(orr, ofs, sizeof orr) == 0);
         }
         /* and the scratch the caller must size from is zero for those */
-        CHECK_EQ_U(tc_mha_scratch_floats(0), 0);
-        CHECK_EQ_U(tc_mha_scratch_floats(-3), 0);
-        CHECK_EQ_U(tc_mha_scratch_floats(257) >= 257, 1);
+        CHECK_EQ_U(tc_mha_scratch_floats(0, 1), 0);
+        CHECK_EQ_U(tc_mha_scratch_floats(-3, 1), 0);
+        CHECK_EQ_U(tc_mha_scratch_floats(257, 0), 0);
+        CHECK_EQ_U(tc_mha_scratch_floats(257, -1), 0);
+        CHECK_EQ_U(tc_mha_scratch_floats(257, 1) >= 257, 1);
+        CHECK_EQ_U(tc_mha_scratch_floats(5, 3), 3 * tc_mha_scratch_floats(5, 1));
     }
+
+    for (int i = 0; i < N_POOLS; i++) tc_pool_destroy(POOLS[i]);
 
     gguf_close(&G);
     arena_destroy(&A);

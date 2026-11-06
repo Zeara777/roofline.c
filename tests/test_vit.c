@@ -15,16 +15,24 @@
  * cosine 0.999999755, max |delta| 4.2e-3, norm ratio 0.999946 — one image,
  * so it is an order of magnitude, not a published figure.
  *
+ * The forward then runs a second time on a pool of every CPU, and every tap
+ * and the embedding must be BIT-IDENTICAL to the single-thread run: the
+ * determinism rule of ARCHITECTURE.md §1, gated end to end rather than kernel
+ * by kernel. The two wall times are printed for orientation only — this is a
+ * test, not a benchmark; `tc-encode --repeat` and `make flops` measure.
+ *
  * The model is 1.2 GB and not in the repo, so this SKIPS when it is absent
  * rather than failing: a fresh clone must still go green on `make test`.
  */
 #include "tt.h"
 #include "arena.h"
 #include "gguf.h"
+#include "pool.h"
 #include "vit.h"
 
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define MODEL_ENV    "ROOFLINE_VIT_MODEL"
 #define MODEL_PATH   "bioclip2-vit-l14-f32.gguf"
@@ -117,9 +125,26 @@ static const struct { const char *name; float atol, rtol; } TOL[] = {
     { "embedding", 6e-4f, 1e-3f },
 };
 
+/* The single-thread run keeps a copy of every tap; the pooled run compares. */
+#define MAX_TAPS 8
+static struct { char name[32]; float *data; size_t n; } KEPT[MAX_TAPS];
+static int n_kept = 0;
+
+static void keep_tap(const char *name, const float *data, size_t n)
+{
+    if (n_kept == MAX_TAPS) { fprintf(stderr, "  too many taps\n"); exit(1); }
+    snprintf(KEPT[n_kept].name, sizeof KEPT[n_kept].name, "%s", name);
+    KEPT[n_kept].data = (float *)malloc(n * sizeof(float));
+    if (KEPT[n_kept].data == NULL) { fprintf(stderr, "  out of memory\n"); exit(1); }
+    memcpy(KEPT[n_kept].data, data, n * sizeof(float));
+    KEPT[n_kept].n = n;
+    n_kept++;
+}
+
 static void check_tap(void *ud, const char *name, const float *data, int rows, int cols)
 {
     (void)ud;
+    keep_tap(name, data, (size_t)rows * (size_t)cols);
     char key[64];
     snprintf(key, sizeof key, "ref.%s", name);
     uint64_t n = 0;
@@ -134,6 +159,31 @@ static void check_tap(void *ud, const char *name, const float *data, int rows, i
     }
     fprintf(stderr, "  no tolerance defined for tap '%s'\n", name);
     exit(1);
+}
+
+/* The pooled forward's taps against the kept ones: memcmp, nothing looser. */
+static void same_tap(void *ud, const char *name, const float *data, int rows, int cols)
+{
+    int *matched = ud;
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (int i = 0; i < n_kept; i++) {
+        if (strcmp(KEPT[i].name, name) != 0) continue;
+        CHECK_EQ_U(KEPT[i].n, n);
+        const int same = KEPT[i].n == n && memcmp(KEPT[i].data, data, n * sizeof(float)) == 0;
+        CHECK(same);
+        if (!same) fprintf(stderr, "  tap '%s' differs between 1 thread and the pool\n", name);
+        (*matched)++;
+        return;
+    }
+    fprintf(stderr, "  pooled forward produced a tap '%s' the single-thread one did not\n", name);
+    exit(1);
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 int main(void)
@@ -190,8 +240,10 @@ int main(void)
     if (emb == NULL) return 1;
 
     printf("   encoding (tc_gemm matmuls, tc_mha attention, reference norms"
-           " and GELU, one image)...\n");
-    CHECK(tc_vit_encode(&m, px, emb, &scratch, check_tap, NULL));
+           " and GELU, one image, 1 thread)...\n");
+    double t1 = now_s();
+    CHECK(tc_vit_encode(&m, px, emb, &scratch, NULL, check_tap, NULL));
+    t1 = now_s() - t1;
 
     /* Cosine against the normalized reference. This is the number that
      * actually matters downstream: the prototype classifier compares cosines,
@@ -208,6 +260,34 @@ int main(void)
     double cosine = dot / sqrt(mag);
     printf("     cosine vs PyTorch: %.9f   (norm %.6f)\n", cosine, sqrt(mag));
     CHECK(cosine >= 0.9999);
+
+    /* ---- the same forward on a pool: every tap and the embedding, same bits.
+     * The scratch is sized by the function for that pool, not assumed. */
+    {
+        const int nt = tc_pool_default_threads();
+        tc_pool_t *pool = tc_pool_create(nt);
+        CHECK(pool != NULL);
+        if (pool != NULL) {
+            CHECK(tc_vit_scratch_bytes(&m, nt) > tc_vit_scratch_bytes(&m, 1));
+            CHECK(tc_vit_scratch_bytes(&m, nt) <= 64u << 20);
+            float *emb2 = (float *)malloc((size_t)m.d_out * sizeof(float));
+            CHECK(emb2 != NULL);
+            if (emb2 != NULL) {
+                int matched = 0;
+                printf("   encoding again on a pool of %d threads...\n", nt);
+                double tn = now_s();
+                CHECK(tc_vit_encode(&m, px, emb2, &scratch, pool, same_tap, &matched));
+                tn = now_s() - tn;
+                CHECK_EQ_U(matched, n_kept);
+                CHECK(memcmp(emb, emb2, (size_t)m.d_out * sizeof(float)) == 0);
+                printf("     %d taps and the embedding bit-identical to the 1-thread run"
+                       "   (wall %.2f s vs %.2f s, orientation only)\n", matched, tn, t1);
+                free(emb2);
+            }
+            tc_pool_destroy(pool);
+        }
+    }
+    for (int i = 0; i < n_kept; i++) free(KEPT[i].data);
 
     char b[32];
     printf("   weights arena %s (%s materialized), scratch peak %s\n",

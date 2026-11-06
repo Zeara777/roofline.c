@@ -53,6 +53,7 @@
 #include "gemm.h"
 #include "mha.h"
 #include "ops.h"
+#include "pool.h"
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define TC_SANITIZED 1
@@ -169,6 +170,12 @@ static int cmp_double(const void *x, const void *y)
 {
     double a = *(const double *)x, b = *(const double *)y;
     return (a > b) - (a < b);
+}
+
+/* An empty chunk, for measuring what a tc_pool_run costs by itself. */
+static void noop_chunk(void *ctx, int chunk, int tid)
+{
+    (void)ctx; (void)chunk; (void)tid;
 }
 
 /* Rep 0 is the warm-up; gflops[] receives the timed ones. */
@@ -394,7 +401,7 @@ int main(int argc, char **argv)
         double bestf = 0.0;
         for (unsigned long r = 0; r < 5; r++) {
             double t0 = now();
-            tc_gemm(C, A, B, M, N, K, true);
+            tc_gemm(C, A, B, M, N, K, true, NULL);
             double el = now() - t0;
             double g = flops / el / 1e9;
             if (g > bestf) bestf = g;
@@ -404,6 +411,56 @@ int main(int argc, char **argv)
                "%.1fx the reference%s\n",
                M, K, N, K, bestf, dim(), 100.0 * bestf / one, bestf / best, rst());
         printf("    %schecksum %.6f%s\n", dim(), (double)C[0], rst());
+
+        /* The same kernel on a pool of every CPU, against the all-core peak
+         * measured above in this same run. Its bits are gated equal to the
+         * one-thread result by build/test_gemm; this only measures it. First
+         * the cost of a dispatch by itself — an empty job, so the number is
+         * the pool's and not a kernel's. */
+        tc_pool_t *pool = ncpu > 1 ? tc_pool_create(ncpu) : NULL;
+        if (pool != NULL) {
+            const unsigned long nd = 2000;
+            tc_pool_run(pool, noop_chunk, NULL, ncpu);          /* wake them */
+            double t0 = now();
+            for (unsigned long r = 0; r < nd; r++) tc_pool_run(pool, noop_chunk, NULL, ncpu);
+            double per = (now() - t0) / (double)nd;
+            printf("\n  %stc_pool — %d threads, one job of %d empty chunks%s\n",
+                   bold(), ncpu, ncpu, rst());
+            printf("    %.2f us per dispatch   %s(a ViT-L forward dispatches ~170 of them)%s\n",
+                   per * 1e6, dim(), rst());
+
+            double bestp = 0.0;
+            for (unsigned long r = 0; r < 5; r++) {
+                t0 = now();
+                tc_gemm(C, A, B, M, N, K, true, pool);
+                double el = now() - t0;
+                double g = flops / el / 1e9;
+                if (g > bestp) bestp = g;
+            }
+            printf("\n  %stc_gemm — the same kernel, %d threads%s\n", bold(), ncpu, rst());
+            printf("    [%d,%d] x [%d,%d]^T   %8.2f GFLOP/s   %s%.1f%% of %d-thread peak, "
+                   "%.2fx one thread%s\n",
+                   M, K, N, K, bestp, dim(), 100.0 * bestp / allc, ncpu, bestp / bestf, rst());
+            printf("    %schecksum %.6f%s\n", dim(), (double)C[0], rst());
+
+            if (split[0] != 0 && split[0] < ncpu) {
+                tc_pool_t *pp = tc_pool_create(split[0]);
+                if (pp != NULL) {
+                    double bestq = 0.0;
+                    for (unsigned long r = 0; r < 5; r++) {
+                        t0 = now();
+                        tc_gemm(C, A, B, M, N, K, true, pp);
+                        double el = now() - t0;
+                        double g = flops / el / 1e9;
+                        if (g > bestq) bestq = g;
+                    }
+                    printf("    %d threads               %8.2f GFLOP/s   %s%.2fx one thread "
+                           "(no core steering — wherever the OS puts them)%s\n",
+                           split[0], bestq, dim(), bestq / bestf, rst());
+                    tc_pool_destroy(pp);
+                }
+            }
+        }
         arena_destroy(&a);
 
         /* ---- attention, the forward's second line ----
@@ -420,14 +477,14 @@ int main(int argc, char **argv)
         const int Tq = 257, NH = 16, HD = 64, NL = 24;
         const size_t Dq = (size_t)NH * (size_t)HD, nq = (size_t)Tq * Dq;
         size_t mneed = 4u * nq * sizeof(float)
-                     + tc_mha_scratch_floats(Tq) * sizeof(float) + (1u << 20);
+                     + tc_mha_scratch_floats(Tq, ncpu) * sizeof(float) + (1u << 20);
         arena_t ma = arena_create(mneed, "mha");
         if (!arena_ok(&ma)) { fprintf(stderr, "tc: cannot reserve %zu bytes\n", mneed); return 1; }
         float *q = ARENA_ARRAY(&ma, float, nq);
         float *k = ARENA_ARRAY(&ma, float, nq);
         float *v = ARENA_ARRAY(&ma, float, nq);
         float *o = ARENA_ARRAY(&ma, float, nq);
-        float *sc = ARENA_ARRAY(&ma, float, tc_mha_scratch_floats(Tq));
+        float *sc = ARENA_ARRAY(&ma, float, tc_mha_scratch_floats(Tq, ncpu));
         /* Bounded and varied: scores near zero would make every exp 1.0 and
          * measure a softmax that never happens in a real forward. */
         for (size_t i = 0; i < nq; i++) {
@@ -455,7 +512,7 @@ int main(int argc, char **argv)
         double mfast = 0.0, mfast_s = 0.0;
         for (unsigned long r = 0; r < 5; r++) {
             double t0 = now();
-            tc_mha(o, q, k, v, Tq, NH, HD, sc);
+            tc_mha(o, q, k, v, Tq, NH, HD, sc, NULL);
             double el = now() - t0;
             double g = mflops / el / 1e9;
             if (g > mfast) { mfast = g; mfast_s = el; }
@@ -468,6 +525,24 @@ int main(int argc, char **argv)
                "approximates%s\n", dim(), mfast_s * NL, NL,
                2.63e-9 * (double)NH * (double)Tq * (double)Tq * (double)NL, rst());
         printf("    %schecksum %.6f%s\n", dim(), (double)o[0], rst());
+
+        if (pool != NULL) {
+            double mp = 0.0, mp_s = 0.0;
+            for (unsigned long r = 0; r < 5; r++) {
+                double t0 = now();
+                tc_mha(o, q, k, v, Tq, NH, HD, sc, pool);
+                double el = now() - t0;
+                double g = mflops / el / 1e9;
+                if (g > mp) { mp = g; mp_s = el; }
+            }
+            printf("\n  %stc_mha — the same kernel, %d threads%s\n", bold(), ncpu, rst());
+            printf("    T=%d, %d heads of %d   %8.2f GFLOP/s   %s%.1f%% of %d-thread peak, "
+                   "%.2fx one thread%s\n",
+                   Tq, NH, HD, mp, dim(), 100.0 * mp / allc, ncpu, mp / mfast, rst());
+            printf("    %s%.3f s for %d layers%s\n", dim(), mp_s * NL, NL, rst());
+            printf("    %schecksum %.6f%s\n", dim(), (double)o[0], rst());
+            tc_pool_destroy(pool);
+        }
         arena_destroy(&ma);
     }
 

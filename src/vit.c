@@ -185,20 +185,100 @@ void tc_vit_free(tc_vit_t *m)
  *
  * Matmuls go through the stage-02 GEMM (gemm.h) and attention through the
  * stage-02 attention kernel (mha.h), each gated against the scalar reference
- * by its own test. Norms, GELU and the residual adds are still the reference:
- * a MEASURED profile of the warm forward puts them at 2.6%, 1.0% and 0.2% of
- * it, so that is where the next profile points, and it does not point hard.
- * test_vit gates this whole forward against PyTorch either way. */
+ * by its own test, and each run on the pool when one is given.
+ *
+ * Norms, GELU and the residual adds are still the REFERENCE kernels, called
+ * unchanged — but on row ranges, one range per pool chunk. They are per-row
+ * or elementwise, so no reduction crosses a range and the bits cannot depend
+ * on how the rows were split; the reference itself stays single-threaded
+ * (ops.h) and this is the graph layer scheduling it, which is where
+ * ARCHITECTURE.md puts batching. Why bother for ops worth ~4% of a one-thread
+ * forward: on eight threads they were MEASURED at 16-18% of the wall time
+ * (`sample` over a 40-forward run, 2026-11-06), with seven workers asleep
+ * while the caller ran them. test_vit gates this whole forward against
+ * PyTorch either way, and gates the pooled forward against the single-thread
+ * one bit for bit. */
 
-size_t tc_vit_scratch_bytes(const tc_vit_t *m)
+typedef enum { ROWS_LAYERNORM, ROWS_GELU, ROWS_ADD } rows_op_t;
+
+typedef struct {
+    rows_op_t    op;
+    float       *out;
+    const float *x, *b;             /* b: the second addend, ROWS_ADD only   */
+    const float *gamma, *beta;      /* ROWS_LAYERNORM only                   */
+    float        eps;
+    bool         quick;             /* ROWS_GELU: which GELU the file says   */
+    size_t       rows, cols;
+} rows_job_t;
+
+/* Rows per chunk. 16 rows of width 1024 is ~16 KiB of layernorm or add and
+ * 16 x 4096 erff calls of GELU: 17 chunks at T=257, enough to spread over
+ * eight threads and coarse enough that the claim is nothing. */
+#define ROWS_PER_CHUNK 16
+
+static void rows_chunk(void *ctx, int chunk, int tid)
+{
+    (void)tid;
+    const rows_job_t *j = ctx;
+    const size_t r0 = (size_t)chunk * ROWS_PER_CHUNK;
+    const size_t r1 = r0 + ROWS_PER_CHUNK < j->rows ? r0 + ROWS_PER_CHUNK : j->rows;
+    const size_t off = r0 * j->cols, n = (r1 - r0) * j->cols;
+    switch (j->op) {
+    case ROWS_LAYERNORM:
+        tc_ref_layernorm(j->out + off, j->x + off, j->gamma, j->beta,
+                         (int)(r1 - r0), (int)j->cols, j->eps);
+        break;
+    case ROWS_GELU:
+        if (j->quick) tc_ref_gelu_quick(j->out + off, j->x + off, n);
+        else          tc_ref_gelu(j->out + off, j->x + off, n);
+        break;
+    case ROWS_ADD:
+        tc_ref_add(j->out + off, j->x + off, j->b + off, n);
+        break;
+    }
+}
+
+static void run_rows(tc_pool_t *pool, rows_job_t *j)
+{
+    const size_t n_chunks = (j->rows + ROWS_PER_CHUNK - 1) / ROWS_PER_CHUNK;
+    tc_pool_run(pool, rows_chunk, j, (int)n_chunks);
+}
+
+static void layernorm_rows(tc_pool_t *pool, float *out, const float *x,
+                           const float *gamma, const float *beta,
+                           size_t rows, size_t cols, float eps)
+{
+    rows_job_t j = { .op = ROWS_LAYERNORM, .out = out, .x = x, .gamma = gamma,
+                     .beta = beta, .eps = eps, .rows = rows, .cols = cols };
+    run_rows(pool, &j);
+}
+
+static void gelu_rows(tc_pool_t *pool, float *out, const float *x, bool quick,
+                      size_t rows, size_t cols)
+{
+    rows_job_t j = { .op = ROWS_GELU, .out = out, .x = x, .quick = quick,
+                     .rows = rows, .cols = cols };
+    run_rows(pool, &j);
+}
+
+static void add_rows(tc_pool_t *pool, float *out, const float *a, const float *b,
+                     size_t rows, size_t cols)
+{
+    rows_job_t j = { .op = ROWS_ADD, .out = out, .x = a, .b = b,
+                     .rows = rows, .cols = cols };
+    run_rows(pool, &j);
+}
+
+size_t tc_vit_scratch_bytes(const tc_vit_t *m, int n_threads)
 {
     const size_t T = (size_t)m->n_token, D = (size_t)m->d_model, F = (size_t)m->d_ffn;
     /* x, h, q, k, v, attn (T*D each) + ffn (T*F) + the attention kernel's
      * scratch, which is wider than the reference's T: it softmaxes a strip of
-     * query rows at a time (mha.h). Asked for rather than assumed, so that
-     * changing the strip height cannot silently overrun a caller's arena. */
+     * query rows at a time, per thread (mha.h). Asked for rather than
+     * assumed, so that changing the strip height or the thread count cannot
+     * silently overrun a caller's arena. */
     return (6 * T * D + T * F) * sizeof(float)
-           + tc_mha_scratch_floats(m->n_token) * sizeof(float)
+           + tc_mha_scratch_floats(m->n_token, n_threads) * sizeof(float)
            + 8 * ARENA_DEFAULT_ALIGN;
 }
 
@@ -231,7 +311,8 @@ static void im2patch(const tc_vit_t *m, const float *px, float *patches)
 }
 
 bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
-                   arena_t *scratch, tc_vit_tap_fn tap, void *ud)
+                   arena_t *scratch, tc_pool_t *pool,
+                   tc_vit_tap_fn tap, void *ud)
 {
     /* size_t for the same reason as in the loader; the int copies below are
      * only for the kernel signatures, which take dimensions as int. */
@@ -248,7 +329,7 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
     float *v    = ALLOC(T * D);
     float *attn = ALLOC(T * D);
     float *ffn  = ALLOC(T * F);
-    float *sm   = ALLOC(tc_mha_scratch_floats(Ti));
+    float *sm   = ALLOC(tc_mha_scratch_floats(Ti, tc_pool_size(pool)));
 #undef ALLOC
     if (sm == NULL) {
         arena_release(scratch, mark);
@@ -266,52 +347,51 @@ bool tc_vit_encode(const tc_vit_t *m, const float *pixels, float *out,
             return false;
         }
         im2patch(m, pixels, patches);
-        tc_linear(x + D, patches, m->patch_embd, NULL, Ti - 1, Di, (int)pdim);
+        tc_linear(x + D, patches, m->patch_embd, NULL, Ti - 1, Di, (int)pdim, pool);
         /* patches is dead now, but the arena is LIFO and x sits below it, so
          * it stays allocated until the release below. 588 KB, once. */
     }
 
     memcpy(x, m->cls_token, D * sizeof(float));
-    tc_ref_add(x, x, m->pos_embd, T * D);
+    add_rows(pool, x, x, m->pos_embd, T, D);
 
-    tc_ref_layernorm(x, x, m->ln_pre_g, m->ln_pre_b, Ti, Di, m->ln_eps);
+    layernorm_rows(pool, x, x, m->ln_pre_g, m->ln_pre_b, T, D, m->ln_eps);
     if (tap) tap(ud, "ln_pre", x, Ti, Di);
 
     for (int i = 0; i < m->n_layer; i++) {
         const tc_vit_block_t *b = &m->blocks[i];
 
-        tc_ref_layernorm(h, x, b->ln1_g, b->ln1_b, Ti, Di, m->ln_eps);
+        layernorm_rows(pool, h, x, b->ln1_g, b->ln1_b, T, D, m->ln_eps);
 
         /* The fused qkv weight is [3D, D] row-major, so its three D-row blocks
          * ARE Wq, Wk and Wv laid out exactly as separate nn.Linear weights.
          * Three calls, no gather: heads then sit contiguous within each row,
          * which is the layout tc_ref_mha documents. */
         const size_t blk = D * D;
-        tc_linear(q, h, b->qkv_w + 0 * blk, b->qkv_b + 0 * D, Ti, Di, Di);
-        tc_linear(k, h, b->qkv_w + 1 * blk, b->qkv_b + 1 * D, Ti, Di, Di);
-        tc_linear(v, h, b->qkv_w + 2 * blk, b->qkv_b + 2 * D, Ti, Di, Di);
+        tc_linear(q, h, b->qkv_w + 0 * blk, b->qkv_b + 0 * D, Ti, Di, Di, pool);
+        tc_linear(k, h, b->qkv_w + 1 * blk, b->qkv_b + 1 * D, Ti, Di, Di, pool);
+        tc_linear(v, h, b->qkv_w + 2 * blk, b->qkv_b + 2 * D, Ti, Di, Di, pool);
 
-        tc_mha(attn, q, k, v, Ti, m->n_head, m->head_dim, sm);
-        tc_linear(h, attn, b->out_w, b->out_b, Ti, Di, Di);
-        tc_ref_add(x, x, h, T * D);
+        tc_mha(attn, q, k, v, Ti, m->n_head, m->head_dim, sm, pool);
+        tc_linear(h, attn, b->out_w, b->out_b, Ti, Di, Di, pool);
+        add_rows(pool, x, x, h, T, D);
 
-        tc_ref_layernorm(h, x, b->ln2_g, b->ln2_b, Ti, Di, m->ln_eps);
-        tc_linear(ffn, h, b->up_w, b->up_b, Ti, Fi, Di);
-        if (m->quick_gelu) tc_ref_gelu_quick(ffn, ffn, T * F);
-        else               tc_ref_gelu(ffn, ffn, T * F);
-        tc_linear(h, ffn, b->down_w, b->down_b, Ti, Di, Fi);
-        tc_ref_add(x, x, h, T * D);
+        layernorm_rows(pool, h, x, b->ln2_g, b->ln2_b, T, D, m->ln_eps);
+        tc_linear(ffn, h, b->up_w, b->up_b, Ti, Fi, Di, pool);
+        gelu_rows(pool, ffn, ffn, m->quick_gelu, T, F);
+        tc_linear(h, ffn, b->down_w, b->down_b, Ti, Di, Fi, pool);
+        add_rows(pool, x, x, h, T, D);
 
         if (tap && i == 0)              tap(ud, "blk0", x, Ti, Di);
         if (tap && i == m->n_layer - 1) tap(ud, "blk_last", x, Ti, Di);
     }
 
-    tc_ref_layernorm(x, x, m->ln_post_g, m->ln_post_b, Ti, Di, m->ln_eps);
+    layernorm_rows(pool, x, x, m->ln_post_g, m->ln_post_b, T, D, m->ln_eps);
     if (tap) tap(ud, "ln_post", x, Ti, Di);
 
     /* CLS row only. v.proj is [D, d_out] — a bare nn.Parameter used as
      * `pooled @ proj`, NOT an nn.Linear weight, so it is NOT transposed. */
-    tc_gemm(out, x, m->proj, 1, m->d_out, Di, false);
+    tc_gemm(out, x, m->proj, 1, m->d_out, Di, false, pool);
     if (tap) tap(ud, "embedding", out, 1, m->d_out);
 
     arena_release(scratch, mark);

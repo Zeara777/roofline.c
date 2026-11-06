@@ -7,6 +7,14 @@
  *
  *   tc-encode model.gguf photo.ppm
  *   tc-encode model.gguf photo.ppm --compare model-f16.gguf
+ *   tc-encode model.gguf photo.ppm --threads=1 --repeat=5
+ *
+ * `--threads` sizes the pool (default: every CPU the OS reports); the
+ * embedding's bits do not depend on it. `--repeat` encodes the same pixels
+ * that many times in one process and reports the times: the first forward
+ * includes faulting the 1.1 GiB mapping in from disk, the rest are compute,
+ * and on an 8 GiB machine only the rest are worth comparing. The repeats are
+ * also checked against each other bit for bit.
  *
  * `--compare` is the reason this tool exists in the form it does. The accuracy
  * gate in tests/test_vit.c deliberately runs against an F32 export, so that its
@@ -22,10 +30,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 #include "arena.h"
 #include "image.h"
+#include "pool.h"
 #include "ppm.h"
 #include "vit.h"
 
@@ -41,8 +51,11 @@ static const char *rst(void)  { return g_color ? RST  : ""; }
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: tc-encode MODEL.gguf IMAGE.ppm [--compare OTHER.gguf] [--no-color]\n"
+        "usage: tc-encode MODEL.gguf IMAGE.ppm [--compare OTHER.gguf]\n"
+        "                 [--threads=N] [--repeat=N] [--no-color]\n"
         "\n"
+        "  --threads=N  pool size, caller included (default: all CPUs online)\n"
+        "  --repeat=N   encode N times in one process and report each time\n"
         "  IMAGE.ppm is a binary Netpbm file (P6 RGB or P5 grayscale, maxval 255).\n"
         "  Convert with whatever the machine has, e.g.\n"
         "      sips -s format bmp in.jpg --out /tmp/x.bmp   # macOS, then convert\n"
@@ -57,11 +70,24 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* CPU seconds this process has used, every thread summed. Printed beside the
+ * wall time because on this 8 GiB machine the two disagree for two reasons
+ * that look alike from outside: a mapping that did not stay resident (wall
+ * grows, CPU does not) and a thread the OS parked (same). With a pool, the
+ * ratio is also the parallelism actually achieved. */
+static double cpu_s(void)
+{
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6
+         + (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec * 1e-6;
+}
+
 /* Load a model and encode the already-normalized pixels. Returns false with the
  * reason already printed. */
 static bool encode_with(const char *path, const float *px, float *emb, int *d_out,
                         double *secs, arena_t *weights, arena_t *scratch,
-                        const tc_vit_t **kept)
+                        tc_pool_t *pool, const tc_vit_t **kept)
 {
     tc_vit_t *m = ARENA_NEW(weights, tc_vit_t);
     if (!tc_vit_load(m, path, weights)) {
@@ -69,7 +95,7 @@ static bool encode_with(const char *path, const float *px, float *emb, int *d_ou
         return false;
     }
     double t0 = now_s();
-    if (!tc_vit_encode(m, px, emb, scratch, NULL, NULL)) {
+    if (!tc_vit_encode(m, px, emb, scratch, pool, NULL, NULL)) {
         fprintf(stderr, "tc-encode: encode failed on %s\n", path);
         return false;
     }
@@ -82,6 +108,7 @@ static bool encode_with(const char *path, const float *px, float *emb, int *d_ou
 int main(int argc, char **argv)
 {
     const char *model = NULL, *image = NULL, *compare = NULL;
+    int threads = tc_pool_default_threads(), repeat = 1;
 
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
@@ -91,12 +118,23 @@ int main(int argc, char **argv)
             compare = argv[++i];
         }
         else if (strncmp(s, "--compare=", 10) == 0) compare = s + 10;
+        else if (strncmp(s, "--threads=", 10) == 0) threads = atoi(s + 10);
+        else if (strncmp(s, "--repeat=", 9) == 0)   repeat = atoi(s + 9);
         else if (s[0] == '-')                       { usage(); return 2; }
         else if (model == NULL)                     model = s;
         else if (image == NULL)                     image = s;
         else                                        { usage(); return 2; }
     }
-    if (model == NULL || image == NULL) { usage(); return 2; }
+    if (model == NULL || image == NULL || threads < 1 || repeat < 1) { usage(); return 2; }
+
+    tc_pool_t *pool = NULL;
+    if (threads > 1) {
+        pool = tc_pool_create(threads);
+        if (pool == NULL) {
+            fprintf(stderr, "tc-encode: cannot create a pool of %d threads\n", threads);
+            return 1;
+        }
+    }
 
     /* An F32 model is used straight out of the mapping; an F16 one materializes
      * to fp32 and needs ~1.3 GB. Two of them, with --compare, is the worst
@@ -165,22 +203,47 @@ int main(int argc, char **argv)
            dim(), probe.weight_bytes ? "  (f16 -> fp32)" : "  (fp32, zero-copy)", rst());
 
     float *emb = ARENA_ARRAY(&io, float, probe.d_out);
-    printf("  encoding, tc_gemm matmuls + tc_mha attention + reference\n"
-           "  norms and GELU, single-threaded...\n");
+    float *emb_prev = ARENA_ARRAY(&io, float, probe.d_out);
+    printf("  encoding, tc_gemm matmuls + tc_mha attention on %d thread%s,\n"
+           "  reference norms and GELU...\n", threads, threads == 1 ? "" : "s");
     fflush(stdout);
-    double t0 = now_s();
-    if (!tc_vit_encode(&probe, px, emb, &scratch, NULL, NULL)) {
-        fprintf(stderr, "tc-encode: encode failed\n");
-        return 1;
+    double t_enc = 0.0, t_best = 0.0, t_worst = 0.0, c_enc = 0.0, c_best = 0.0;
+    bool same_bits = true;
+    for (int r = 0; r < repeat; r++) {
+        double t0 = now_s(), c0 = cpu_s();
+        if (!tc_vit_encode(&probe, px, emb, &scratch, pool, NULL, NULL)) {
+            fprintf(stderr, "tc-encode: encode failed\n");
+            return 1;
+        }
+        double t = now_s() - t0, c = cpu_s() - c0;
+        if (r == 0) {
+            t_enc = t;
+            c_enc = c;
+        } else {
+            if (r == 1 || t < t_best)  { t_best = t; c_best = c; }
+            if (r == 1 || t > t_worst) t_worst = t;
+            if (memcmp(emb, emb_prev, (size_t)probe.d_out * sizeof(float)) != 0)
+                same_bits = false;
+        }
+        memcpy(emb_prev, emb, (size_t)probe.d_out * sizeof(float));
     }
-    double t_enc = now_s() - t0;
 
     double norm = 0.0;
     for (int i = 0; i < probe.d_out; i++) norm += (double)emb[i] * (double)emb[i];
     norm = sqrt(norm);
 
-    printf("  embedding[%d]  norm %.6f  %s(%.2f s)%s\n",
-           probe.d_out, norm, dim(), t_enc, rst());
+    printf("  embedding[%d]  norm %.6f  %s(%.2f s wall, %.2f s cpu — the first forward "
+           "faults the mapping in)%s\n", probe.d_out, norm, dim(), t_enc, c_enc, rst());
+    if (repeat > 1) {
+        printf("  %d more forwards: %s%.3f s best%s (%.2f s cpu, %.1fx), %.3f s worst, "
+               "%s bit-identical\n", repeat - 1, bold(), t_best, rst(), c_best,
+               c_best / t_best, t_worst, same_bits ? "all" : "NOT");
+        if (!same_bits) {
+            fprintf(stderr, "tc-encode: forwards differed — the determinism "
+                            "rule (ARCHITECTURE.md §1) is broken\n");
+            return 1;
+        }
+    }
     printf("  first 6: ");
     for (int i = 0; i < 6 && i < probe.d_out; i++) printf("%+.6f ", (double)emb[i]);
     printf("\n");
@@ -191,7 +254,7 @@ int main(int argc, char **argv)
         float *emb2 = ARENA_ARRAY(&io, float, probe.d_out);
         int d2 = 0;
         double t2 = 0.0;
-        if (!encode_with(compare, px, emb2, &d2, &t2, &weights, &scratch, NULL))
+        if (!encode_with(compare, px, emb2, &d2, &t2, &weights, &scratch, pool, NULL))
             return 1;
         if (d2 != probe.d_out) {
             fprintf(stderr, "tc-encode: projection dims differ (%d vs %d)\n",
@@ -221,6 +284,7 @@ int main(int argc, char **argv)
                dim(), rst());
     }
 
+    tc_pool_destroy(pool);
     arena_destroy(&io);
     arena_destroy(&scratch);
     arena_destroy(&weights);

@@ -1,5 +1,5 @@
 # tc — a transformer inference engine in C
-# Stage 01: arena, GGUF loader, tokenizer, fp32 forward pass.
+# Stage 01: arena, GGUF loader, fp32 forward pass. Stage 02: NEON kernels, threads.
 
 CC      ?= cc
 
@@ -7,7 +7,7 @@ CC      ?= cc
 # `make ASAN=1 test` followed by `make tools` linked ASAN objects without the
 # runtime and failed with a wall of undefined __asan_* symbols — a confusing
 # error for a mundane cause.
-BUILD   ?= build$(if $(ASAN),-asan)$(if $(STRICT),-strict)
+BUILD   ?= build$(if $(ASAN),-asan)$(if $(TSAN),-tsan)$(if $(STRICT),-strict)
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -42,8 +42,19 @@ ifdef ASAN
   LDFLAGS += -fsanitize=address,undefined
 endif
 
-LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/gemm.c src/mha.c src/dequant.c \
-            src/vit.c src/image.c src/ppm.c
+# make TSAN=1  -> ThreadSanitizer. The gate for src/pool.c and every kernel
+# that runs on it: a data race that a passing run merely got lucky on is
+# reported here. Exclusive with ASAN (the runtimes do not coexist). Tests only.
+ifdef TSAN
+  ifdef ASAN
+    $(error ASAN and TSAN cannot be combined)
+  endif
+  CFLAGS  += -fsanitize=thread -O1
+  LDFLAGS += -fsanitize=thread
+endif
+
+LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/pool.c src/gemm.c src/mha.c \
+            src/dequant.c src/vit.c src/image.c src/ppm.c
 LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 
 TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c tools/tc_flops.c
@@ -52,12 +63,16 @@ TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode \
 
 # pthreads live in libc on both targets (libSystem; glibc >= 2.34), so this is a
 # flag rather than a dependency. Darwin's clang warns that -pthread is unused.
+# The library itself threads now (src/pool.c), so the flag is global rather
+# than per-tool.
 ifneq ($(UNAME_S),Darwin)
-  PTHREAD := -pthread
+  CFLAGS  += -pthread
+  LDFLAGS += -pthread
 endif
 
-TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_gemm.c \
-            tests/test_mha.c tests/test_vit.c tests/test_image.c tests/test_ppm.c
+TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_pool.c \
+            tests/test_gemm.c tests/test_mha.c tests/test_vit.c tests/test_image.c \
+            tests/test_ppm.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
 .PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards
@@ -74,27 +89,26 @@ $(BUILD)/tc-encode: $(BUILD)/tools/tc_encode.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-# The compute roof. Threads like tc-bandwidth, but links the library too so the
-# reference kernel can be measured against the peak it is being compared to.
-$(BUILD)/tools/tc_flops.o: CFLAGS += $(PTHREAD)
+# The compute roof. Links the library too, so the kernels can be measured
+# against the peak they are being compared to.
 $(BUILD)/tc-flops: $(BUILD)/tools/tc_flops.o $(LIB_OBJ)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $(PTHREAD) $^ $(LDLIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 # Standalone: it measures the machine, not the engine, so it links no library.
-$(BUILD)/tools/tc_bandwidth.o: CFLAGS += $(PTHREAD)
 $(BUILD)/tc-bandwidth: $(BUILD)/tools/tc_bandwidth.o
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $(PTHREAD) $^ $(LDLIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 # The bandwidth every tc-inspect ceiling divides by. Refuses a sanitizer build:
-# under ASAN it would measure the sanitizer.
+# under a sanitizer it would measure the sanitizer.
+SANITIZED := $(or $(ASAN),$(TSAN))
 bandwidth: $(BUILD)/tc-bandwidth
-	@$(if $(ASAN),echo "refusing: under ASAN this measures the sanitizer" >&2; exit 1,./$<)
+	@$(if $(SANITIZED),echo "refusing: under a sanitizer this measures the sanitizer" >&2; exit 1,./$<)
 
-# The other roof. Same refusal: under a sanitizer this measures the sanitizer.
+# The other roof. Same refusal.
 flops: $(BUILD)/tc-flops
-	@$(if $(ASAN),echo "refusing: under ASAN this measures the sanitizer" >&2; exit 1,./$<)
+	@$(if $(SANITIZED),echo "refusing: under a sanitizer this measures the sanitizer" >&2; exit 1,./$<)
 
 $(BUILD)/test_%: $(BUILD)/tests/test_%.o $(LIB_OBJ)
 	@mkdir -p $(@D)

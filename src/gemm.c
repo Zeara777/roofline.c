@@ -85,26 +85,40 @@ static void tile_4x4(float *C, size_t ldc,
     C[3 * ldc + 0] = r30; C[3 * ldc + 1] = r31; C[3 * ldc + 2] = r32; C[3 * ldc + 3] = r33;
 }
 
-void tc_gemm(float *C, const float *A, const float *B,
-             int M, int N, int K, bool b_transposed)
+typedef struct {
+    float       *C;
+    const float *A, *B, *bias;      /* bias may be NULL                      */
+    size_t       M, N, K;
+    size_t       M4, N4;            /* rounded down to the tile              */
+    size_t       n_panels;          /* N4 / 4                                */
+} gemm_job_t;
+
+/* One chunk is one 4-column panel of B swept against all of A — or, for the
+ * last chunk when N % 4 != 0, the 1..3 tail columns. Chunks partition the
+ * COLUMNS of C, so every output element is written by exactly one chunk, in
+ * tile_4x4's or dot_k's fixed reduction order; which thread ran the chunk
+ * cannot change a bit.
+ *
+ * B-panel outer, as before threading: a 4-row panel of B (16 KiB at K=1024)
+ * stays hot in L1 across the whole sweep of A, so B streams from memory once
+ * in total rather than once per row tile of A. On the ffn_up shape that is
+ * the difference between ~21 MiB of DRAM traffic and ~1 GiB — and with eight
+ * threads the latter would be bandwidth-bound at a sixth of the compute
+ * roof. A (1 MiB) re-streams per panel, but from L2, which the P cores share.
+ *
+ * A panel is ~26 us of work at the ViT shape (2*257*4*1024 flops at 80
+ * GFLOP/s), so the atomic claim per chunk is well under 1% of it, and 256 to
+ * 1024 chunks per matmul leave the fast cores free to take more of them. */
+static void gemm_chunk(void *ctx, int chunk, int tid)
 {
-    if (!b_transposed) {
-        /* The untransposed case has one call site, the [1,d_out] projection —
-         * ~0.001% of an encode. Optimizing it would be unmeasured complexity. */
-        tc_ref_gemm(C, A, B, M, N, K, false);
-        return;
-    }
+    (void)tid;
+    const gemm_job_t *j = ctx;
+    const size_t Ms = j->M, Ns = j->N, Ks = j->K, M4 = j->M4;
+    const float *A = j->A, *B = j->B, *bias = j->bias;
+    float *C = j->C;
 
-    const size_t Ms = (size_t)M, Ns = (size_t)N, Ks = (size_t)K;
-    const size_t M4 = Ms & ~(size_t)3, N4 = Ns & ~(size_t)3;
-
-    /* B-panel outer. A 4-row panel of B (16 KiB at K=1024) stays hot in L1
-     * across the whole sweep of A, so B streams from memory once in total
-     * rather than once per row tile of A. On the ffn_up shape that is the
-     * difference between ~21 MiB of DRAM traffic and ~1 GiB — without it the
-     * 8-thread future of this kernel would be bandwidth-bound at a sixth of
-     * the compute roof. A (1 MiB) re-streams per panel, but from L2. */
-    for (size_t n0 = 0; n0 < N4; n0 += 4) {
+    if ((size_t)chunk < j->n_panels) {
+        const size_t n0 = (size_t)chunk * 4;
         const float *b0 = B + (n0 + 0) * Ks, *b1 = B + (n0 + 1) * Ks,
                     *b2 = B + (n0 + 2) * Ks, *b3 = B + (n0 + 3) * Ks;
         for (size_t m0 = 0; m0 < M4; m0 += 4)
@@ -120,31 +134,78 @@ void tc_gemm(float *C, const float *A, const float *B,
             c[2] = dot_k(a, b2, Ks);
             c[3] = dot_k(a, b3, Ks);
         }
+        if (bias != NULL) {
+            const float y0 = bias[n0], y1 = bias[n0 + 1],
+                        y2 = bias[n0 + 2], y3 = bias[n0 + 3];
+            for (size_t m = 0; m < Ms; m++) {
+                float *c = C + m * Ns + n0;
+                c[0] += y0; c[1] += y1; c[2] += y2; c[3] += y3;
+            }
+        }
+    } else {
+        for (size_t n = j->N4; n < Ns; n++) {
+            const float *b = B + n * Ks;
+            for (size_t m = 0; m < Ms; m++)
+                C[m * Ns + n] = dot_k(A + m * Ks, b, Ks);
+        }
+        if (bias != NULL)
+            for (size_t m = 0; m < Ms; m++)
+                for (size_t n = j->N4; n < Ns; n++) C[m * Ns + n] += bias[n];
     }
-    for (size_t n = N4; n < Ns; n++) {
-        const float *b = B + n * Ks;
-        for (size_t m = 0; m < Ms; m++)
-            C[m * Ns + n] = dot_k(A + m * Ks, b, Ks);
+}
+
+/* The b_transposed GEMM, with or without a bias and with or without a pool.
+ * There is one body: the single-thread path is this same chunk function run
+ * in order on the caller, not a second kernel. */
+static void gemm_bt(float *C, const float *A, const float *B, const float *bias,
+                    int M, int N, int K, tc_pool_t *pool)
+{
+    gemm_job_t j;
+    j.C = C; j.A = A; j.B = B; j.bias = bias;
+    j.M = (size_t)M; j.N = (size_t)N; j.K = (size_t)K;
+    j.M4 = j.M & ~(size_t)3;
+    j.N4 = j.N & ~(size_t)3;
+    j.n_panels = j.N4 / 4;
+    const int n_chunks = (int)j.n_panels + (j.N4 != j.N ? 1 : 0);
+    tc_pool_run(pool, gemm_chunk, &j, n_chunks);
+}
+
+void tc_gemm(float *C, const float *A, const float *B,
+             int M, int N, int K, bool b_transposed, tc_pool_t *pool)
+{
+    if (!b_transposed) {
+        /* The untransposed case has one call site, the [1,d_out] projection —
+         * ~0.001% of an encode. Optimizing it would be unmeasured complexity. */
+        tc_ref_gemm(C, A, B, M, N, K, false);
+        return;
     }
+    gemm_bt(C, A, B, NULL, M, N, K, pool);
+}
+
+void tc_linear(float *y, const float *x, const float *W, const float *bias,
+               int M, int N, int K, tc_pool_t *pool)
+{
+    gemm_bt(y, x, W, bias, M, N, K, pool);
 }
 
 #else /* no kernel written for this ISA yet — see gemm.h */
 
 void tc_gemm(float *C, const float *A, const float *B,
-             int M, int N, int K, bool b_transposed)
+             int M, int N, int K, bool b_transposed, tc_pool_t *pool)
 {
+    (void)pool;
     tc_ref_gemm(C, A, B, M, N, K, b_transposed);
 }
 
-#endif /* __ARM_NEON */
-
 void tc_linear(float *y, const float *x, const float *W, const float *bias,
-               int M, int N, int K)
+               int M, int N, int K, tc_pool_t *pool)
 {
-    tc_gemm(y, x, W, M, N, K, true);
+    tc_gemm(y, x, W, M, N, K, true, pool);
     if (bias != NULL)
         for (size_t m = 0; m < (size_t)M; m++) {
             float *row = y + m * (size_t)N;
             for (size_t n = 0; n < (size_t)N; n++) row[n] += bias[n];
         }
 }
+
+#endif /* __ARM_NEON */

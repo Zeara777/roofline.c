@@ -12,12 +12,20 @@
  * length). Eight rows would need 32 accumulators and spill. */
 #define STRIP 4
 
-size_t tc_mha_scratch_floats(int T)
+/* Strips per pool chunk. A chunk is (head, STRIP*STRIPS_PER_CHUNK query rows):
+ * 32 rows is ~45 us of work at the ViT shape (4 * 32 * 257 * 64 * 2 flops at
+ * 47 GFLOP/s), enough to make the atomic claim per chunk negligible, and
+ * 16 heads x 9 groups = 144 chunks per layer is enough for the fast cores to
+ * take more than their share. Only the claiming granularity depends on it;
+ * the rows a strip covers, and so the bits, do not. */
+#define STRIPS_PER_CHUNK 8
+
+size_t tc_mha_scratch_floats(int T, int n_threads)
 {
-    if (T <= 0) return 0;
+    if (T <= 0 || n_threads <= 0) return 0;
     /* Deliberately not ISA-dependent — see mha.h. The reference needs only T,
      * but a caller's arena budget must not change shape with the ISA. */
-    return (size_t)STRIP * (size_t)T;
+    return (size_t)STRIP * (size_t)T * (size_t)n_threads;
 }
 
 #if defined(__ARM_NEON)
@@ -238,8 +246,73 @@ static void mha_row(float *o, const float *qh, const float *kh, const float *vh,
     }
 }
 
+typedef struct {
+    float       *out;
+    const float *q, *k, *v;
+    float       *scratch;           /* STRIP * T floats per thread           */
+    size_t       T, hd, Ds;
+    size_t       groups_per_head;   /* ceil(T / (STRIP * STRIPS_PER_CHUNK))  */
+    float        scale;
+} mha_job_t;
+
+/* One chunk: one head, one group of up to STRIP*STRIPS_PER_CHUNK query rows.
+ * Full strips go through the tiled path; the rows past the last full strip —
+ * only ever in a head's last group, since groups start on a strip boundary —
+ * go through mha_row, exactly the rows that went there before threading.
+ * Each output row is written by one chunk, with the phases' fixed orders, so
+ * the thread that ran it cannot change a bit. The thread's own slice of the
+ * scratch is what makes that safe: nothing here is shared but the inputs. */
+static void mha_chunk(void *ctx, int chunk, int tid)
+{
+    const mha_job_t *j = ctx;
+    const size_t Ts = j->T, hd = j->hd, Ds = j->Ds;
+    const float scale = j->scale;
+    const size_t h = (size_t)chunk / j->groups_per_head;
+    const size_t g = (size_t)chunk % j->groups_per_head;
+    float *scratch = j->scratch + (size_t)tid * STRIP * Ts;
+
+    const size_t off = h * hd;
+    const float *qh = j->q + off, *kh = j->k + off, *vh = j->v + off;
+    float *oh = j->out + off;
+
+    const size_t t_begin = g * STRIP * STRIPS_PER_CHUNK;
+    size_t t_end = t_begin + STRIP * STRIPS_PER_CHUNK;
+    if (t_end > Ts) t_end = Ts;
+
+    size_t t0 = t_begin;
+    for (; t0 + STRIP <= t_end; t0 += STRIP) {
+        float *w0 = scratch, *w1 = scratch + Ts,
+              *w2 = scratch + 2 * Ts, *w3 = scratch + 3 * Ts;
+        const float *q0 = qh + (t0 + 0) * Ds, *q1 = qh + (t0 + 1) * Ds,
+                    *q2 = qh + (t0 + 2) * Ds, *q3 = qh + (t0 + 3) * Ds;
+
+        size_t s = 0;
+        for (; s + 4 <= Ts; s += 4)
+            score_tile(scratch + s, Ts, q0, q1, q2, q3,
+                       kh + (s + 0) * Ds, kh + (s + 1) * Ds,
+                       kh + (s + 2) * Ds, kh + (s + 3) * Ds, hd, scale);
+        for (; s < Ts; s++) {
+            const float *kp = kh + s * Ds;
+            w0[s] = dot_hd(q0, kp, hd) * scale;
+            w1[s] = dot_hd(q1, kp, hd) * scale;
+            w2[s] = dot_hd(q2, kp, hd) * scale;
+            w3[s] = dot_hd(q3, kp, hd) * scale;
+        }
+
+        softmax_row(w0, Ts); softmax_row(w1, Ts);
+        softmax_row(w2, Ts); softmax_row(w3, Ts);
+
+        accum_v_4(oh + (t0 + 0) * Ds, oh + (t0 + 1) * Ds,
+                  oh + (t0 + 2) * Ds, oh + (t0 + 3) * Ds,
+                  w0, w1, w2, w3, vh, Ds, hd, Ts);
+    }
+
+    for (size_t t = t0; t < t_end; t++)
+        mha_row(oh + t * Ds, qh + t * Ds, kh, vh, Ds, hd, Ts, scale, scratch);
+}
+
 void tc_mha(float *out, const float *q, const float *k, const float *v,
-            int T, int n_head, int head_dim, float *scratch)
+            int T, int n_head, int head_dim, float *scratch, tc_pool_t *pool)
 {
     /* Degenerate shapes go to the reference rather than being special-cased
      * here, so that "what does tc_mha do at T == 0" has exactly one answer and
@@ -249,53 +322,24 @@ void tc_mha(float *out, const float *q, const float *k, const float *v,
         return;
     }
 
-    const size_t Ts = (size_t)T, hd = (size_t)head_dim;
-    const size_t Ds = (size_t)n_head * hd;
-    const size_t T4 = Ts & ~(size_t)(STRIP - 1);
-    const float scale = 1.0f / sqrtf((float)head_dim);
-
-    for (size_t h = 0; h < (size_t)n_head; h++) {
-        const size_t off = h * hd;
-        const float *qh = q + off, *kh = k + off, *vh = v + off;
-        float *oh = out + off;
-
-        for (size_t t0 = 0; t0 < T4; t0 += STRIP) {
-            float *w0 = scratch, *w1 = scratch + Ts,
-                  *w2 = scratch + 2 * Ts, *w3 = scratch + 3 * Ts;
-            const float *q0 = qh + (t0 + 0) * Ds, *q1 = qh + (t0 + 1) * Ds,
-                        *q2 = qh + (t0 + 2) * Ds, *q3 = qh + (t0 + 3) * Ds;
-
-            size_t s = 0;
-            for (; s + 4 <= Ts; s += 4)
-                score_tile(scratch + s, Ts, q0, q1, q2, q3,
-                           kh + (s + 0) * Ds, kh + (s + 1) * Ds,
-                           kh + (s + 2) * Ds, kh + (s + 3) * Ds, hd, scale);
-            for (; s < Ts; s++) {
-                const float *kp = kh + s * Ds;
-                w0[s] = dot_hd(q0, kp, hd) * scale;
-                w1[s] = dot_hd(q1, kp, hd) * scale;
-                w2[s] = dot_hd(q2, kp, hd) * scale;
-                w3[s] = dot_hd(q3, kp, hd) * scale;
-            }
-
-            softmax_row(w0, Ts); softmax_row(w1, Ts);
-            softmax_row(w2, Ts); softmax_row(w3, Ts);
-
-            accum_v_4(oh + (t0 + 0) * Ds, oh + (t0 + 1) * Ds,
-                      oh + (t0 + 2) * Ds, oh + (t0 + 3) * Ds,
-                      w0, w1, w2, w3, vh, Ds, hd, Ts);
-        }
-
-        for (size_t t = T4; t < Ts; t++)
-            mha_row(oh + t * Ds, qh + t * Ds, kh, vh, Ds, hd, Ts, scale, scratch);
-    }
+    mha_job_t j;
+    j.out = out; j.q = q; j.k = k; j.v = v; j.scratch = scratch;
+    j.T = (size_t)T;
+    j.hd = (size_t)head_dim;
+    j.Ds = (size_t)n_head * j.hd;
+    j.groups_per_head = (j.T + STRIP * STRIPS_PER_CHUNK - 1) / (STRIP * STRIPS_PER_CHUNK);
+    j.scale = 1.0f / sqrtf((float)head_dim);
+    /* One body, pool or no pool: with NULL the chunks run in order on the
+     * caller, head-major — the loop order this kernel had before threading. */
+    tc_pool_run(pool, mha_chunk, &j, (int)((size_t)n_head * j.groups_per_head));
 }
 
 #else /* no kernel written for this ISA yet — see mha.h */
 
 void tc_mha(float *out, const float *q, const float *k, const float *v,
-            int T, int n_head, int head_dim, float *scratch)
+            int T, int n_head, int head_dim, float *scratch, tc_pool_t *pool)
 {
+    (void)pool;
     tc_ref_mha(out, q, k, v, T, n_head, head_dim, scratch);
 }
 
