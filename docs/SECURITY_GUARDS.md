@@ -77,6 +77,12 @@ while carrying two high advisories:
   uv's standalone Python here. It is not needed: requirements.txt is pinned
   exactly, and an exact version is what OSV wants. The supply-chain pinning
   pays for itself a second time.
+  `querybatch` returns ids without severity, so each unique id is fetched
+  (`/v1/vulns/<id>`, cached 7 days) and rated: `database_specific.severity`
+  label, else a CVSS v3 score, else **unknown** (its own count, never "none").
+  A lookup that cannot complete is FAILED, not clean.
+- `pnpm` is found on PATH, then in `~/.nvm/versions/node/*/bin` (newest first);
+  none found is FAILED ("could not audit: pnpm not found"), exit 2.
 
 An audit that could not run is recorded as **FAILED, never as clean**. Reporting
 "0 vulnerabilities" for a scan that never happened is the one output worse than
