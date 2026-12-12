@@ -289,9 +289,9 @@ bytes whatever it was stored as, which is the entire memory win thrown away.
 It is the other half of the quantized kernels' gate.
 
 **`quant.c`** — the definition of a quantized linear: `tc_ref_linear_q`, a
-Q8_0 weight matrix times fp32 activations, reading the 34-byte blocks in place
-— one weight decoded per multiply, element-indexed so it reads like the format
-description. Every Q8_0 weight is exact in fp32 (an f16 scale times an int8 is
+Q8_0 or Q4_K weight matrix times fp32 activations, reading the 34- or 144-byte
+blocks in place — one weight decoded per multiply, element-indexed so it reads
+like the format description. Every Q8_0 weight is exact in fp32 (an f16 scale times an int8 is
 at most 19 significant bits), so the reference computes exactly the products
 "dequantize, then `tc_ref_linear`" computes, in the same order. It is still not
 bit-identical to that at `-O2`, and the reason is worth knowing: the compiler
@@ -301,8 +301,22 @@ So the gate is a tolerance on the scale that rounding lives on — |Δ| over
 Σ|x·w| — at 8e-7 against a measured 8.2e-8. Its reading of the format was
 checked once against ggml's own writer: a synthetic F32 model quantized by the
 `llama-quantize` that ships with Ollama gave 671,744 Q8_0 weights whose every
-scale and code matched a re-derivation of ggml's quantizer (a session check,
-not a committed gate — it needs that binary).
+scale and code matched a re-derivation of ggml's quantizer, and Q4_K weights
+that decode back to the originals at 0.072–0.080 relative RMS — what 4.5 bits
+should leave, where a wrong nibble order measures ~1.4 (a session check, not a
+committed gate — it needs that binary).
+
+Q4_K is the format with something to get wrong: eight sub-blocks of 32, each
+with a 6-bit scale and a 6-bit min packed into 12 bytes whose top bits belong
+to other sub-blocks, and nibbles split low/high across 64-weight groups. The
+unpacking exists once (`tc_q4_k_scale_min` in `quant.h`) and is held to an
+*encoder* written separately from ggml's packing rule, on every code in every
+slot. On real data — `TC_REAL_GGUF=<a Q4_K_M file> ./build/test_quant`, opt-in
+because the file is 4.6 GiB — two Llama-3.1-8B tensors decode to finite weights
+with sd 0.024–0.027, and all 24,576 of their superblocks carry the fingerprint
+ggml's quantizer leaves: the largest of the eight scale codes is exactly 63,
+because it stores d as the largest scale over 63. A misread of the high bits
+would leave that true in ~12% of them.
 
 **`vit.c`** — the CLIP vision transformer forward pass, end to end: patch embed,
 24 pre-LN blocks, CLS pooling, projection. On BioCLIP-2 (ViT-L/14) the

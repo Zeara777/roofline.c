@@ -6,7 +6,7 @@
 
 bool tc_quant_supported(ggml_type_t t)
 {
-    return t == GGML_TYPE_Q8_0;
+    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K;
 }
 
 size_t tc_quant_row_bytes(ggml_type_t t, int K)
@@ -33,6 +33,28 @@ static float q8_0_weight(const unsigned char *row, size_t k)
     return tc_f16_to_f32(d16) * (float)qs[k % TC_Q8_0_QK];
 }
 
+/* Q4_K: superblock k / 256 at 144 bytes each. Within it, weight j = k % 256
+ * is in 64-weight group g = j / 64, at i = j % 64: the low nibble of
+ * qs[32g + i] for i < 32 (sub-block 2g), the high nibble of qs[32g + i - 32]
+ * otherwise (sub-block 2g + 1). w = (d * sc) * q - (dmin * m), where every
+ * product is exact (quant.h) and the subtraction rounds once. */
+static float q4_k_weight(const unsigned char *row, size_t k)
+{
+    const unsigned char *blk = row + (k / TC_Q4_K_QK) * TC_Q4_K_BYTES;
+    const size_t j = k % TC_Q4_K_QK, g = j / 64, i = j % 64;
+    const unsigned sub = (unsigned)(2 * g + (i >= 32 ? 1 : 0));
+    uint16_t d16, m16;
+    memcpy(&d16, blk, sizeof d16);
+    memcpy(&m16, blk + 2, sizeof m16);
+    unsigned sc, m;
+    tc_q4_k_scale_min(blk + 4, sub, &sc, &m);
+    const unsigned char byte = blk[16 + 32 * g + i % 32];
+    const unsigned q = i < 32 ? (byte & 15u) : (unsigned)(byte >> 4);
+    const float d1 = tc_f16_to_f32(d16) * (float)sc;
+    const float m1 = tc_f16_to_f32(m16) * (float)m;
+    return d1 * (float)q - m1;
+}
+
 typedef float (*weight_fn)(const unsigned char *row, size_t k);
 
 bool tc_ref_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
@@ -42,7 +64,7 @@ bool tc_ref_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     const size_t row_bytes = tc_quant_row_bytes(wt, K);
     if (row_bytes == 0 && K != 0) return false;      /* K is not whole blocks */
 
-    weight_fn weight = q8_0_weight;
+    weight_fn weight = wt == GGML_TYPE_Q8_0 ? q8_0_weight : q4_k_weight;
 
     /* tc_ref_gemm's loop, with B[n,k] replaced by the decoded weight: the same
      * fp32 accumulator, the same sequential k order, the bias after. Indices

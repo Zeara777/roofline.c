@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "quant.h"
+
 float tc_f16_to_f32(uint16_t h)
 {
     const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
@@ -71,6 +73,33 @@ bool tc_dequant(float *dst, const void *src, size_t n, ggml_type_t t)
             const float d = tc_f16_to_f32(h);
             const signed char *qs = (const signed char *)(p + 2);
             for (size_t j = 0; j < 32u; j++) dst[b * 32u + j] = d * (float)qs[j];
+        }
+        return true;
+    }
+
+    case GGML_TYPE_Q4_K: {
+        /* 144-byte superblocks of 256 weights; the layout is tabulated in
+         * quant.h. Group by group, as ggml writes it out: 32 low nibbles for
+         * sub-block 2g, then 32 high nibbles of the same bytes for 2g + 1. */
+        if (n % 256u != 0) return false;
+        const unsigned char *p = (const unsigned char *)src;
+        float *o = dst;
+        for (size_t b = 0; b < n / 256u; b++, p += 144) {
+            uint16_t h;
+            memcpy(&h, p, sizeof h);
+            const float d = tc_f16_to_f32(h);
+            memcpy(&h, p + 2, sizeof h);
+            const float dmin = tc_f16_to_f32(h);
+            const unsigned char *qs = p + 16;
+            for (unsigned g = 0; g < 4; g++, qs += 32) {
+                unsigned sc, m;
+                tc_q4_k_scale_min(p + 4, 2 * g, &sc, &m);
+                const float d1 = d * (float)sc, m1 = dmin * (float)m;
+                tc_q4_k_scale_min(p + 4, 2 * g + 1, &sc, &m);
+                const float d2 = d * (float)sc, m2 = dmin * (float)m;
+                for (size_t i = 0; i < 32u; i++) *o++ = d1 * (float)(qs[i] & 15u) - m1;
+                for (size_t i = 0; i < 32u; i++) *o++ = d2 * (float)(qs[i] >> 4) - m2;
+            }
         }
         return true;
     }
