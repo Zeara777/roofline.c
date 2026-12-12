@@ -186,11 +186,12 @@ static double cpu_now(void)
  * ridge (ARCHITECTURE.md §3):
  *
  *   GEMV, [1,4096] x [14336,4096]^T — one decode step of an 8B Llama's
- *   ffn_up. Every weight is read once and used once: ~2 flops per weight, so
- *   ~1.9 flops per byte of Q8_0, far left of the ridge. The number that
- *   matters is bytes of WEIGHT per second against the measured read
- *   bandwidth; GFLOP/s is printed for completeness. The matrix (62 MiB of
- *   Q8_0) is several times every cache, so each run streams it from DRAM.
+ *   ffn_up (Q4_K: [28672,4096], gate and up together). Every weight is read
+ *   once and used once: 2 flops per weight, so ~1.9 flops per byte of Q8_0
+ *   and ~3.6 of Q4_K, both left of the ridge. The number that matters is
+ *   bytes of WEIGHT per second against the measured read bandwidth; GFLOP/s
+ *   is printed for completeness. Either matrix is ~64 MiB, several times
+ *   every cache, so each run streams it from DRAM.
  *
  *   GEMM, [257,1024] x [4096,1024]^T — the ViT's ffn_up, the shape tc_gemm is
  *   measured on. Compute-bound; the decode is 1/257 of the work, so it should
@@ -215,6 +216,22 @@ static void fill_q8_0_blocks(unsigned char *W, size_t nblocks)
  * CPU time is accounted coarsely for threads other than the caller (MEASURED:
  * a single 6 ms pooled run reported 9.2x on 8 threads), so the ratio is taken
  * over at least 5 runs and 0.25 s. */
+/* Q4_K superblocks with the structure a real quantizer leaves: d and dmin
+ * small and positive, every scale and min byte and nibble varied. Only the
+ * work matters here; the values are checksum fodder. */
+static void fill_q4_k_blocks(unsigned char *W, size_t nblocks)
+{
+    for (size_t b = 0; b < nblocks; b++) {
+        unsigned char *blk = W + b * 144;
+        const uint16_t d16 = (uint16_t)(0x1C00u + (b % 89u));     /* ~2^-8 */
+        const uint16_t m16 = (uint16_t)(0x1800u + (b % 83u));
+        memcpy(blk, &d16, 2);
+        memcpy(blk + 2, &m16, 2);
+        for (size_t j = 4; j < 144; j++)
+            blk[j] = (unsigned char)((b * 131u + j * 29u) % 251u);
+    }
+}
+
 typedef struct { double gflops, wall, ratio; int runs; } qrun_t;
 
 static qrun_t time_linear_q(float *y, const float *x, const unsigned char *W,
@@ -244,7 +261,10 @@ static qrun_t time_linear_q(float *y, const float *x, const unsigned char *W,
 static void quant_lines(ggml_type_t wt, double one, double allc, double bw,
                         int ncpu, tc_pool_t *pool, double gemm1, double gemmn)
 {
-    const int GK = 4096, GN = 14336;               /* GEMV */
+    /* GEMV: ~64 MiB of weights either way, several times every cache — so
+     * Q4_K's matrix has twice the rows (an 8B Llama's ffn_gate and ffn_up
+     * together). GFLOP/s and GB/s do not depend on N. */
+    const int GK = 4096, GN = wt == GGML_TYPE_Q4_K ? 28672 : 14336;
     const int MM = 257, MN = 4096, MK = 1024;      /* GEMM */
     const size_t rb_g = tc_quant_row_bytes(wt, GK), rb_m = tc_quant_row_bytes(wt, MK);
     const size_t wg = (size_t)GN * rb_g, wm = (size_t)MN * rb_m;
@@ -263,6 +283,9 @@ static void quant_lines(ggml_type_t wt, double one, double allc, double bw,
     if (wt == GGML_TYPE_Q8_0) {
         fill_q8_0_blocks(Wg, wg / 34);
         fill_q8_0_blocks(Wm, wm / 34);
+    } else {
+        fill_q4_k_blocks(Wg, wg / 144);
+        fill_q4_k_blocks(Wm, wm / 144);
     }
     for (size_t i = 0; i < (size_t)GK; i++) xg[i] = (float)((i % 17) + 1) * 0.01f;
     for (size_t i = 0; i < (size_t)MM * (size_t)MK; i++) xm[i] = (float)((i % 17) + 1) * 0.01f;
@@ -718,6 +741,7 @@ int main(int argc, char **argv)
 
         /* ---- quantized weights, then the fp32 GEMV they are measured against */
         quant_lines(GGML_TYPE_Q8_0, one, allc, bw, ncpu, pool, bestf, bestp_all);
+        quant_lines(GGML_TYPE_Q4_K, one, allc, bw, ncpu, pool, bestf, bestp_all);
         fp32_gemv_line(bw, pool, ncpu);
         if (pool != NULL) tc_pool_destroy(pool);
     }
