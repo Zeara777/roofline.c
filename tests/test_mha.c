@@ -47,7 +47,9 @@
 #include "ops.h"
 #include "pool.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 static gguf_t G;
@@ -275,13 +277,17 @@ int main(void)
     }
 
     /* ---- degenerate sizes delegate to the reference: bit-identical ----
-     * Zero, not negative. A negative dimension is a precondition violation of
-     * the op itself, not a case with an answer: tc_ref_mha casts T to size_t
-     * and walks the whole address space, and tc_mha delegates to it rather
-     * than being quietly safer than the definition it is checked against. The
-     * loader is what refuses nonsense dimensions (tc_vit_load), so none ever
-     * reaches either kernel. tc_mha_scratch_floats IS total, since a caller
-     * sizes an allocation from it before any of that is known. */
+     * Zero and negative. A zero dimension has an answer, and it writes no
+     * output. A negative one has none: tc_ref_mha refuses it before any cast
+     * to size_t (where -1 is SIZE_MAX, and the loops would walk the address
+     * space — ASAN caught exactly that on T = -1) and returns having read and
+     * written nothing, scratch included. tc_mha is not separately guarded: it
+     * delegates every dimension <= 0 to the reference, so it is exactly as
+     * safe as the definition it is checked against, never quietly safer, and
+     * the memcmp below holds on the refused cases as on the rest. The loader
+     * still refuses nonsense dimensions first (tc_vit_load); this is what a
+     * caller that skips it gets. tc_mha_scratch_floats is total too, since a
+     * caller sizes an allocation from it before any of that is known. */
     {
         float q[16], k[16], v[16], orr[16], ofs[16], s[64];
         fill(q, 16);
@@ -289,14 +295,22 @@ int main(void)
         fill(v, 16);
         const struct { int T, H, HD; } bad[] = {
             { 0, 2, 4 }, { 2, 0, 4 }, { 2, 2, 0 }, { 0, 0, 0 },
+            { -1, 2, 4 }, { 2, -1, 4 }, { 2, 2, -1 }, { -1, -1, -1 },
+            { 0, -1, 4 }, { INT_MIN, 2, 4 },
         };
-        for (int i = 0; i < 4; i++) {
+        const int n_bad = (int)(sizeof bad / sizeof bad[0]);
+        for (int i = 0; i < n_bad; i++) {
+            const bool refused = bad[i].T < 0 || bad[i].H < 0 || bad[i].HD < 0;
             for (int j = 0; j < 16; j++) { orr[j] = 3.0f; ofs[j] = 3.0f; }
+            for (int j = 0; j < 64; j++) s[j] = -7.5f;
             tc_ref_mha(orr, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s);
+            for (int j = 0; j < 16; j++) CHECK(orr[j] == 3.0f);
+            if (refused) for (int j = 0; j < 64; j++) CHECK(s[j] == -7.5f);
             tc_mha(ofs, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s, NULL);
             CHECK(memcmp(orr, ofs, sizeof orr) == 0);
             tc_mha(ofs, q, k, v, bad[i].T, bad[i].H, bad[i].HD, s, POOLS[N_POOLS - 1]);
             CHECK(memcmp(orr, ofs, sizeof orr) == 0);
+            if (refused) for (int j = 0; j < 64; j++) CHECK(s[j] == -7.5f);
         }
         /* and the scratch the caller must size from is zero for those */
         CHECK_EQ_U(tc_mha_scratch_floats(0, 1), 0);

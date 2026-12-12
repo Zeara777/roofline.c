@@ -112,6 +112,13 @@ void tc_ref_softmax_rows(float *out, const float *x, int rows, int cols)
 void tc_ref_mha(float *out, const float *q, const float *k, const float *v,
                 int T, int n_head, int head_dim, float *scratch)
 {
+    /* Refused before any of them is cast or multiplied: (size_t)-1 is
+     * SIZE_MAX, so a negative T or n_head is a loop over the address space,
+     * and a negative head_dim is a stride across it. The refusal is the one
+     * tc_ref_linear_q makes (quant.c) — nothing written — but this signature
+     * has no return value to carry the `false`, so it is a no-op (ops.h). */
+    if (T < 0 || n_head < 0 || head_dim < 0) return;
+
     const int D = n_head * head_dim;
     const float scale = 1.0f / sqrtf((float)head_dim);
 
