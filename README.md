@@ -21,7 +21,7 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
-    the bits unchanged (encode 2.28 s → 0.55 s); Q8_0 / Q4_K kernels that read
+    the bits unchanged (encode 2.24 s → 0.52 s); Q8_0 / Q4_K kernels that read
     the blocks in place, gated against their own reference
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
@@ -93,32 +93,37 @@ it, which is the number that decides whether optimizing is worth anything.
 ```
 $ ./build/tc-flops
   fp32 FMA, 16 independent chains, NEON 4-wide
-    1 thread               102.0 GFLOP/s      <- 99.6% of the 102.4 spec product
-    8 threads              456.8 GFLOP/s
+    1 thread               101.8 GFLOP/s      <- 99.4% of the 102.4 spec product
+    8 threads              487.4 GFLOP/s
   the ridge point
-    456.8 GFLOP/s / 62.0 GB/s = 7.4 flops per byte
+    487.4 GFLOP/s / 62.0 GB/s = 7.9 flops per byte
   tc_ref_gemm — the reference, the definition of the op
-    [257,1024] x [4096,1024]^T      2.40 GFLOP/s   0.52% of peak
+    [257,1024] x [4096,1024]^T      2.36 GFLOP/s   0.48% of peak
     arithmetic intensity 128.5 flops/byte
   tc_gemm — stage 02, NEON 4x4 tile, one thread
-    [257,1024] x [4096,1024]^T     82.01 GFLOP/s   80.4% of 1-thread peak, 34.2x the reference
+    [257,1024] x [4096,1024]^T     83.48 GFLOP/s   82.0% of 1-thread peak, 35.4x the reference
   tc_pool — 8 threads, one job of 8 empty chunks
-    2.00 us per dispatch   (a ViT-L forward dispatches ~170 of them)
+    0.99 us per dispatch   (a ViT-L forward dispatches ~170 of them)
   tc_gemm — the same kernel, 8 threads
-    [257,1024] x [4096,1024]^T    375.33 GFLOP/s   85.6% of 8-thread peak, 4.58x one thread
+    [257,1024] x [4096,1024]^T    374.48 GFLOP/s   76.8% of 8-thread peak, 4.48x one thread
   tc_ref_mha — the reference, the definition of the op
-    T=257, 16 heads of 64            8.58 GFLOP/s   8.45% of 1-thread peak
-    0.757 s for 24 layers — the forward's second line, after the matmuls
+    T=257, 16 heads of 64            8.25 GFLOP/s   8.11% of 1-thread peak
+    0.787 s for 24 layers — the forward's second line, after the matmuls
   tc_mha — stage 02, 4-row strip, one thread
-    T=257, 16 heads of 64           46.75 GFLOP/s   46.0% of 1-thread peak, 5.5x the reference
-    0.139 s for 24 layers, of which 0.067 s is expf that neither kernel approximates
+    T=257, 16 heads of 64           44.71 GFLOP/s   43.9% of 1-thread peak, 5.5x the reference
+    0.145 s for 24 layers, of which 0.067 s is expf that neither kernel approximates
   tc_mha — the same kernel, 8 threads
-    T=257, 16 heads of 64          187.22 GFLOP/s   42.7% of 8-thread peak, 4.19x one thread
+    T=257, 16 heads of 64          186.71 GFLOP/s   38.3% of 8-thread peak, 4.14x one thread
     0.035 s for 24 layers
 ```
 
-(The one-thread lines are the 2026-10-03 run; the pool lines are 2026-11-06,
-when the same-run peaks were 100.4 / 438.4 GFLOP/s on a loaded machine. Every
+(Each line is the median of three `make flops` runs on a quiet machine,
+2026-12-12, binaries built at `d0f5214`: 1-minute load 1.3–1.4 when they
+started, no other process above 6% CPU. The 8-thread peak spread 473.7–496.9;
+every other line moved less than 2%. The loaded 2026-11-06 runs had put the
+8-thread peak at 438.4 — the load depressed the *peak*, not the kernel:
+`tc_gemm` read 375.3 then and 374.5 now, so its share of the peak fell from
+85.6% to 76.8% only because the denominator was measured honestly. Every
 figure is one `make flops` away.)
 
 Two things settle there. The spec product for one P core — 4 FMA pipes ×
@@ -149,9 +154,9 @@ The third withdrawal is the other seven cores. `src/pool.c` runs both kernels
 on a pool of threads that *claim* chunks rather than being assigned them — this
 chip has four fast cores and four slow ones, and a fast core should simply take
 more — and the chunks partition output elements, never a reduction, so the bits
-are the same on one thread and on eight. `tc_gemm` reaches 85.6% of the
-8-thread peak (4.58x one thread), `tc_mha` 42.7% (4.19x), and the forward goes
-**2.28 s → 0.55 s** on this M1 with every tap and the embedding memcmp-identical
+are the same on one thread and on eight. `tc_gemm` reaches 76.8% of the
+8-thread peak (4.48x one thread), `tc_mha` 38.3% (4.14x), and the forward goes
+**2.24 s → 0.52 s** on this M1 with every tap and the embedding memcmp-identical
 to the single-thread run (`test_vit` gates that). The norms, GELU and residual
 adds are still the reference kernels, called unchanged on row ranges across the
 same pool: a profile of the eight-thread forward put them at 16–18% of its wall
@@ -247,32 +252,32 @@ Q8_0, 4.6e-7 for Q4_K, 3.4e-7 on real Llama blocks) and the usual `memcmp`
 across pools of 1, 2, 3, 4 and 8 threads.
 
 ```
-$ ./build/tc-flops    # MEASURED 2026-12-12, two runs, load average 2.6-2.7: loaded machine, to be re-measured
+$ ./build/tc-flops    # MEASURED 2026-12-12, median of three runs on a quiet machine (d0f5214)
   tc_linear_q — Q8_0 weights (8.50 bits each), decoded inside the loop
-    GEMV [1,4096] x [14336,4096]^T, 1 thread   20.77 GFLOP/s   11.0 GB/s of weights = 17.8% of 62.0
-    GEMV, 8 threads                   97.87 GFLOP/s   52.0 GB/s of weights = 83.9% of 62.0
-    GEMM [257,1024] x [4096,1024]^T, 1 thread  82.45 GFLOP/s  81.9% of peak, 1.01x tc_gemm fp32
-    GEMM, 8 threads                  368.65 GFLOP/s  78.2% of peak, 1.00x tc_gemm fp32
+    GEMV [1,4096] x [14336,4096]^T, 1 thread   21.19 GFLOP/s   11.3 GB/s of weights = 18.2% of 62.0
+    GEMV, 8 threads                   98.03 GFLOP/s   52.1 GB/s of weights = 84.0% of 62.0
+    GEMM [257,1024] x [4096,1024]^T, 1 thread  82.91 GFLOP/s  81.2% of peak, 0.99x tc_gemm fp32
+    GEMM, 8 threads                  371.96 GFLOP/s  74.9% of peak, 0.99x tc_gemm fp32
   tc_linear_q — Q4_K weights (4.50 bits each), decoded inside the loop
-    GEMV [1,4096] x [28672,4096]^T, 1 thread   17.15 GFLOP/s    4.8 GB/s of weights =  7.8% of 62.0
-    GEMV, 8 threads                   82.24 GFLOP/s   23.1 GB/s of weights = 37.3% of 62.0
-    GEMM [257,1024] x [4096,1024]^T, 1 thread  81.70 GFLOP/s  81.1% of peak, 1.00x tc_gemm fp32
-    GEMM, 8 threads                  371.70 GFLOP/s  78.9% of peak, 1.01x tc_gemm fp32
+    GEMV [1,4096] x [28672,4096]^T, 1 thread   17.50 GFLOP/s    4.9 GB/s of weights =  7.9% of 62.0
+    GEMV, 8 threads                   82.33 GFLOP/s   23.2 GB/s of weights = 37.3% of 62.0
+    GEMM [257,1024] x [4096,1024]^T, 1 thread  81.83 GFLOP/s  80.4% of peak, 0.98x tc_gemm fp32
+    GEMM, 8 threads                  373.63 GFLOP/s  76.7% of peak, 1.00x tc_gemm fp32
   tc_linear — fp32 weights, the same GEMV, for the bytes the blocks save
-    GEMV [1,4096] x [4096,4096]^T, 8 threads   56.6 GB/s of weights = 91.3% of 62.0
+    GEMV [1,4096] x [4096,4096]^T, 8 threads   57.2 GB/s of weights = 92.2% of 62.0
 ```
 
 Three things there. **The GEMM does not care**: at 257 rows the decode is
-1/257 of the work and both formats run at the fp32 kernel's rate, 0.99–1.01x,
+1/257 of the work and both formats run at the fp32 kernel's rate, 0.98–1.00x,
 in about a quarter and a seventh of its memory. **The Q8_0 GEMV is bandwidth-bound on
 the chip**: 52 GB/s against the fp32 stream's 57, so its 3.76x fewer bytes are
 nearly all speedup — ~49 G weights/s against ~14. **The Q4_K GEMV is not**: 23 GB/s,
 37% of the roof, ~41 G weights/s — *slower per weight than Q8_0* although it
 reads half the bytes. Both decodes are SIMD-throughput-bound on one core (cpu/wall
 1.00; Q8_0 is ~18 SIMD ops per 16 weights, DERIVED ~11.4 G weights/s at 4 a
-cycle against a measured 10.4; Q4_K adds the nibble split and a scale unpack per
-sub-block, 8.6 measured), and eight cores — four of them efficiency cores — buy
-4.7–4.8x of that, which covers Q8_0's bytes and not Q4_K's. So with fp32
+cycle against a measured 10.6; Q4_K adds the nibble split and a scale unpack per
+sub-block, 8.7 measured), and eight cores — four of them efficiency cores — buy
+4.6–4.7x of that, which covers Q8_0's bytes and not Q4_K's. So with fp32
 activations Q4_K buys *capacity*, not decode speed, on this M1: for an 8B model
 ~0.2 s of GEMV per token (DERIVED, 8e9 weights / 41e9) against a 12.6 tok/s
 bandwidth roof. The known way past it is integer dot products against
@@ -291,7 +296,7 @@ a condition variable, so an idle pool costs nothing; the caller takes the
 mutex on every dispatch so a wake can never be lost between a worker's check
 and its wait, and waits for every worker to check in before returning, which
 is what makes the next job's fields safe to write. A dispatch of eight empty
-chunks is a MEASURED 2 µs. `NULL` is a valid pool everywhere one is accepted
+chunks is a MEASURED 1 µs (0.98–1.01 over three quiet runs; 2.0 on a loaded machine). `NULL` is a valid pool everywhere one is accepted
 and means "run inline": every kernel's single-thread path *is* its threaded
 path with one claimant, not a second code path. Gated by `test_pool` (every
 chunk once, results visible, tids in range, the sleep/wake path exercised) and
@@ -434,14 +439,14 @@ against them byte for byte rather than against a hand-written 2x2.
 engine that starts from a file rather than a fixture.
 
 ```
-$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --repeat=8
+$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --threads=8 --repeat=41
   320x240 RGB -> resize 298x224 -> crop 224        (1.4 ms)
   encoding, tc_gemm matmuls + tc_mha attention on 8 threads, reference norms and GELU...
-  embedding[768]  norm 46.252588  (0.96 s wall, 4.15 s cpu — the first forward faults the mapping in)
-  7 more forwards: 0.594 s best (4.15 s cpu, 7.0x), 0.727 s worst, all bit-identical
+  embedding[768]  norm 46.252588  (2.84 s wall, 4.40 s cpu — the first forward faults the mapping in)
+  40 more forwards: 0.521 s best (4.10 s cpu, 7.9x), 0.528 s worst, all bit-identical
 
-$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --threads=1 --repeat=8
-  7 more forwards: 2.276 s best (2.27 s cpu, 1.0x), 5.306 s worst, all bit-identical
+$ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm --threads=1 --repeat=11
+  10 more forwards: 2.243 s best (2.24 s cpu, 1.0x), 2.307 s worst, all bit-identical
 
 $ ./build/tc-encode bioclip2-vit-l14-f32.gguf tests/fixtures/photo.ppm \
       --compare bioclip2-vit-l14-f16.gguf
@@ -456,12 +461,13 @@ from disk, and on an 8 GiB machine that varies run to run because the pages do
 not all stay resident — which is what `--repeat` is for, and why the "worst"
 column exists. CPU time is printed beside wall time because the two disagree
 here for reasons that look alike from outside: a mapping that did not stay
-resident, or a thread the OS parked under load (the 5.3 s worst above is one of
-those; its CPU time was 2.3 s). With a pool the ratio is also the parallelism
-achieved — 7.0x of CPU for a 3.8x wall speedup, the difference being the four
+resident, or a thread the OS parked under load (on the loaded machine of
+2026-11-06 a one-thread worst was 5.3 s for 2.3 s of CPU). With a pool the ratio is also the parallelism
+achieved — 7.9x of CPU for a 4.3x wall speedup, the difference being the four
 efficiency cores burning seconds for less work, and the workers' spin. The
-compute figures, MEASURED 2026-11-06: **2.28 s on one thread, 0.55–0.59 s on
-eight** (best of 7 and of 39 resident forwards), from 2.88 s before `tc_mha`
+compute figures, MEASURED 2026-12-12 on a quiet machine (`d0f5214`, the commands
+above): **2.24 s on one thread, 0.52 s on eight** (best of 10 and of 40 resident
+forwards; the 40 spread 0.521–0.528), 0.79 s on four, from 2.88 s before `tc_mha`
 and 67.5 s before any stage-02 kernel. The embedding's bits were identical
 across every forward of every run, which the tool checks and would refuse to
 print otherwise.
@@ -492,8 +498,8 @@ round-trips the format through two independent implementations.
 - [x] ViT forward: patch embed → pos → 24 blocks → CLS pool → projection
 - [x] **Gate:** embedding cosine ≥ 0.9999 vs the PyTorch reference — 0.999999919
 - [x] Measure the bandwidth instead of quoting the spec — 62 GB/s read
-- [x] Measure the *other* roof too — 102.0 GFLOP/s on one thread, 456.8 on
-      eight; `tc_ref_gemm` sits at 0.52% of it
+- [x] Measure the *other* roof too — 101.8 GFLOP/s on one thread, 487.4 on
+      eight (median of three quiet runs); `tc_ref_gemm` sits at 0.52% of it
 - [x] Spend the first of that budget: NEON 4x4-tile GEMM, gated against the
       reference — 82–84 GFLOP/s, 80–84% of the one-thread peak, encode
       67.5 s → 2.8 s with the cosine against PyTorch unmoved
@@ -503,8 +509,8 @@ round-trips the format through two independent implementations.
       reference at 8e-7 — 46–47% of the one-thread peak, 5.5x the reference,
       forward 2.88 s → 2.21 s, cosine against PyTorch again unmoved
 - [x] Spend the third: a thread pool with claimed chunks, both kernels and the
-      row-wise reference ops on it — `tc_gemm` at 85.6% of the 8-thread peak,
-      forward 2.28 s → 0.55 s, every tap and the embedding memcmp-identical to
+      row-wise reference ops on it — `tc_gemm` at 77% of the 8-thread peak,
+      forward 2.24 s → 0.52 s, every tap and the embedding memcmp-identical to
       one thread, TSAN clean
 - [x] Quantized kernels: Q8_0 / Q4_K linears that read the blocks in place —
       a reference that is their definition, NEON kernels on the pool gated
