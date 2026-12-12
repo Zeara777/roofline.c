@@ -230,6 +230,38 @@ scratch than the reference — a strip per thread, not a row — so it exposes
 `tc_mha_scratch_floats(T, n_threads)` and the caller sizes its arena from that
 rather than assuming.
 
+**`tc_linear_q`** (in `gemm.c`) — the stage's actual point: a linear whose
+weights stay in the blocks the file stores, so a Q8_0 matrix occupies 8.5 bits
+a weight in memory and is read at that size. Each chunk decodes only what it is
+about to use. For a GEMV (an LM's decode, M < 4) every weight is decoded in
+registers and consumed by the FMA that needs it; for M ≥ 4 a 4-row panel is
+decoded once into a per-thread L1 scratch and swept against every row of x by
+`tc_gemm`'s own tile. Because each decoded weight is exact and both paths add in
+the fp32 kernel's order, the result is the same bits as `tc_linear` on the
+dequantized matrix — gated with `memcmp`, beside the real gate against
+`tc_ref_linear_q` (6e-6 of Σ|x·w| against a measured 5.7e-7) and the usual
+`memcmp` across pools of 1, 2, 3, 4 and 8 threads.
+
+```
+$ ./build/tc-flops        # MEASURED 2026-12-12, loaded machine (load 5.7-6.3): to be re-measured
+  tc_linear_q — Q8_0 weights (8.50 bits each), decoded inside the loop
+    GEMV [1,4096] x [14336,4096]^T, 1 thread   21.09 GFLOP/s   11.2 GB/s of weights = 18.1% of 62.0
+    GEMV, 8 threads                   96.90 GFLOP/s   51.5 GB/s of weights = 83.0% of 62.0
+    GEMM [257,1024] x [4096,1024]^T, 1 thread  81.14 GFLOP/s  80.9% of peak, 0.99x tc_gemm fp32
+    GEMM, 8 threads                  371.13 GFLOP/s  79.9% of peak, 1.02x tc_gemm fp32
+  tc_linear — fp32 weights, the same GEMV, for the bytes the blocks save
+    GEMV [1,4096] x [4096,4096]^T, 8 threads   56.7 GB/s of weights = 91.4% of 62.0
+```
+
+Two things there. On eight threads the Q8_0 GEMV streams weights at nearly
+the rate the fp32 GEMV does — 51 against 57 GB/s — so it is bandwidth-bound and
+its 3.76x fewer bytes are nearly all speedup: ~48 G weights/s against ~14.
+On ONE thread it is not: 11 GB/s, cpu/wall 1.00, because the decode is ~18
+SIMD operations per 16 weights and a P core issues 4 a cycle (DERIVED: ~11.4 G
+weights/s, which is what it does). A cheaper decode — the scale applied per
+block instead of per weight — would trade the bit-identity above for ~20%
+there; it was not done, because on the whole chip the decode is not the limit.
+
 **`pool.c`** — the threading layer: workers that run one job at a time, split
 into chunks any thread may claim from an atomic counter. Claimed, not assigned,
 because the M1 has four performance and four efficiency cores and the kernels

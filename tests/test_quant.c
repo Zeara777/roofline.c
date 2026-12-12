@@ -31,8 +31,10 @@
 #include "tt.h"
 #include "arena.h"
 #include "dequant.h"
+#include "gemm.h"
 #include "gguf.h"
 #include "ops.h"
+#include "pool.h"
 #include "quant.h"
 
 #include <math.h>
@@ -358,6 +360,208 @@ static void section_unsupported(void)
            refused);
 }
 
+/* ==== the optimized kernel: tc_linear_q (gemm.h) ==========================
+ *
+ * Three gates, in order of importance:
+ *
+ *   against tc_ref_linear_q, the definition — a tolerance on the same
+ *   |d| / sum|x*w| scale as above, because the kernel adds in the fp32 GEMM's
+ *   lane-split order and the reference sequentially;
+ *
+ *   against tc_linear on the dequantized matrix — memcmp. Not a substitute for
+ *   the first gate (that would be checking one fast kernel against another);
+ *   it pins a structural claim gemm.h makes: decoding in place changed no
+ *   weight and no order, so the only difference from the fp32 kernel is where
+ *   the weights came from;
+ *
+ *   on pools of 1, 2, 3, 4 and 8 — memcmp against no pool, outputs poisoned
+ *   first, and a canary past each pool's scratch. */
+
+static const int POOL_SIZES[] = { 1, 2, 3, 4, 8 };
+#define N_POOLS (int)(sizeof POOL_SIZES / sizeof POOL_SIZES[0])
+static tc_pool_t *POOLS[N_POOLS];
+
+/* MEASURED on arm64: worst |d| / sum|x*w| of tc_linear_q against the
+ * reference = 5.7e-7 over the shapes below (worst |d| 0.195, K = 4096) and
+ * 6.1e-8 over the scale edges, the same at -O2 and under ASAN at -O1 — the
+ * kernel's order is fixed by intrinsics, and the reference's fusion choice is
+ * small beside the lane split. The tolerance is ~10x. */
+#define TOL_KERNEL 6e-6
+
+typedef struct { size_t structural_bad, pool_bad, canary_bad, runs; } kstats_t;
+
+#define CANARY 16
+static const float CANARY_VAL = -31337.25f;
+
+static float *scratch_with_canary(size_t floats)
+{
+    float *s = (float *)arena_alloc_or_die(&A, (floats + CANARY) * sizeof(float), 64);
+    for (size_t i = 0; i < floats + CANARY; i++) s[i] = CANARY_VAL;
+    return s;
+}
+static bool canary_ok(const float *s, size_t floats)
+{
+    for (size_t i = floats; i < floats + CANARY; i++)
+        if (s[i] != CANARY_VAL) return false;
+    return true;
+}
+
+static void fill_blocks(unsigned char *W, ggml_type_t wt, int N, int K)
+{
+    if (wt == GGML_TYPE_Q8_0) fill_q8_0(W, N, K);
+}
+
+static void gate_kernel(tally_t *t, kstats_t *ks, ggml_type_t wt,
+                        int M, int N, int K, bool with_bias)
+{
+    const size_t mark = arena_mark(&A);
+    const size_t MK = (size_t)M * (size_t)K, NK = (size_t)N * (size_t)K,
+                 MN = (size_t)M * (size_t)N;
+    const size_t wbytes = (size_t)N * tc_quant_row_bytes(wt, K);
+    unsigned char *W = (unsigned char *)arena_alloc_or_die(&A, wbytes + 1, 64) + 1;
+    float *x  = (float *)arena_alloc_or_die(&A, MK * 4 + 4, 64);
+    float *wf = (float *)arena_alloc_or_die(&A, NK * 4 + 4, 64);
+    float *b  = (float *)arena_alloc_or_die(&A, (size_t)N * 4 + 4, 64);
+    float *yr = (float *)arena_alloc_or_die(&A, MN * 4 + 4, 64);
+    float *yk = (float *)arena_alloc_or_die(&A, MN * 4 + 4, 64);
+    float *yd = (float *)arena_alloc_or_die(&A, MN * 4 + 4, 64);
+    float *yp = (float *)arena_alloc_or_die(&A, MN * 4 + 4, 64);
+    fill_blocks(W, wt, N, K);
+    fill(x, MK);
+    fill(b, (size_t)N);
+    const float *bias = with_bias ? b : NULL;
+
+    CHECK(tc_ref_linear_q(yr, x, W, wt, bias, M, N, K));
+    const size_t s1 = tc_linear_q_scratch_floats(M, K, 1);
+    float *sc = scratch_with_canary(s1);
+    CHECK(tc_linear_q(yk, x, W, wt, bias, M, N, K, s1 ? sc : NULL, NULL));
+    CHECK(tc_dequant(wf, W, NK, wt));
+    tally(t, yk, yr, x, wf, bias, M, N, K);
+
+    tc_linear(yd, x, wf, bias, M, N, K, NULL);
+    if (memcmp(yk, yd, MN * 4) != 0) ks->structural_bad++;
+    if (!canary_ok(sc, s1)) ks->canary_bad++;
+
+    for (int pi = 0; pi < N_POOLS; pi++) {
+        const size_t sp = tc_linear_q_scratch_floats(M, K, POOL_SIZES[pi]);
+        float *scp = scratch_with_canary(sp);
+        for (size_t e = 0; e < MN; e++) yp[e] = -12345.0f;
+        CHECK(tc_linear_q(yp, x, W, wt, bias, M, N, K, sp ? scp : NULL, POOLS[pi]));
+        if (memcmp(yk, yp, MN * 4) != 0) ks->pool_bad++;
+        if (!canary_ok(scp, sp)) ks->canary_bad++;
+    }
+    ks->runs++;
+    arena_release(&A, mark);
+}
+
+static void report_kstats(const char *what, const kstats_t *ks)
+{
+    CHECK(ks->structural_bad == 0);
+    CHECK(ks->pool_bad == 0);
+    CHECK(ks->canary_bad == 0);
+    printf("   %-30s %zu runs: bits = tc_linear(dequant) %s, same bits on "
+           "pools of 1,2,3,4,8 %s, canaries %s\n", what, ks->runs,
+           ks->structural_bad ? "NO" : "yes", ks->pool_bad ? "NO" : "yes",
+           ks->canary_bad ? "HIT" : "intact");
+}
+
+/* Every path in the kernel: GEMV panels (M < 4) in chunks of 8 panels with a
+ * partial last chunk (N = 110: 27 panels), the 4x4 tile and its m tails
+ * (M >= 4), N tails of 1..3 (tail chunk alone when N < 4), one block and a
+ * Llama-width row, and the ViT's 257 rows in miniature. */
+static const struct { int M, N, K; } KSHAPES[] = {
+    { 1, 1, 32 },    { 1, 3, 64 },    { 2, 5, 96 },    { 3, 7, 160 },
+    { 1, 110, 256 }, { 1, 64, 4096 }, { 4, 4, 32 },    { 5, 9, 256 },
+    { 6, 2, 64 },    { 8, 36, 1024 }, { 17, 67, 256 }, { 257, 12, 1024 },
+};
+
+static void section_kernel(ggml_type_t wt, const char *name)
+{
+    tally_t t = { 0, 0, 0, 0.0, 0.0, 0 };
+    kstats_t ks = { 0, 0, 0, 0 };
+    for (size_t i = 0; i < sizeof KSHAPES / sizeof KSHAPES[0]; i++) {
+        gate_kernel(&t, &ks, wt, KSHAPES[i].M, KSHAPES[i].N, KSHAPES[i].K, false);
+        gate_kernel(&t, &ks, wt, KSHAPES[i].M, KSHAPES[i].N, KSHAPES[i].K, true);
+    }
+    char what[64];
+    snprintf(what, sizeof what, "%s tc_linear_q vs ref", name);
+    report(what, &t, TOL_KERNEL);
+    snprintf(what, sizeof what, "%s tc_linear_q", name);
+    report_kstats(what, &ks);
+}
+
+/* The kernel refuses what the reference refuses, plus a missing scratch when
+ * the shape needs one; it accepts NULL scratch for a GEMV. */
+static void section_kernel_contract(void)
+{
+    unsigned char W[8 * 4 * 34];
+    fill_q8_0(W, 8, 128);
+    float x[8 * 128], b[8], y[64], yr[64];
+    fill(x, 8 * 128);
+    fill(b, 8);
+    float sc[4 * 128];
+
+    for (int e = 0; e < 64; e++) y[e] = -7.0f;
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q6_K, NULL, 1, 2, 256, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q4_0, NULL, 1, 2, 64, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_F32, NULL, 1, 2, 64, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 2, 2, 48, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, -1, 2, 32, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 2, -1, 32, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 2, 2, -32, NULL, NULL));
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 4, 2, 32, NULL, NULL));  /* needs scratch */
+    CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 4, 2, 32, NULL, POOLS[N_POOLS - 1]));
+    for (int e = 0; e < 64; e++) CHECK(y[e] == -7.0f);
+    CHECK_EQ_U(tc_linear_q_scratch_floats(3, 1024, 8), 0);
+    CHECK_EQ_U(tc_linear_q_scratch_floats(4, 1024, 8), 4u * 1024u * 8u);
+    CHECK_EQ_U(tc_linear_q_scratch_floats(4, 0, 8), 0);
+    CHECK_EQ_U(tc_linear_q_scratch_floats(4, 1024, 0), 0);
+    /* M < 4 needs none: NULL is accepted and the result is the gated one */
+    CHECK(tc_linear_q(y, x, W, GGML_TYPE_Q8_0, b, 3, 8, 128, NULL, POOLS[N_POOLS - 1]));
+    CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q8_0, b, 3, 8, 128));
+    {
+        float wf[8 * 128];
+        CHECK(tc_dequant(wf, W, 8 * 128, GGML_TYPE_Q8_0));
+        tally_t t = { 0, 0, 0, 0.0, 0.0, 0 };
+        tally(&t, y, yr, x, wf, b, 3, 8, 128);
+        CHECK(t.worst_rel <= TOL_KERNEL && t.nonfinite_bad == 0);
+    }
+    /* M = 0, N = 0: nothing written; K = 0: the bias, or zero */
+    for (int e = 0; e < 64; e++) y[e] = -7.0f;
+    CHECK(tc_linear_q(y, x, W, GGML_TYPE_Q8_0, b, 0, 4, 32, sc, NULL));
+    CHECK(tc_linear_q(y, x, W, GGML_TYPE_Q8_0, b, 4, 0, 32, sc, POOLS[1]));
+    for (int e = 0; e < 64; e++) CHECK(y[e] == -7.0f);
+    CHECK(tc_linear_q(y, x, W, GGML_TYPE_Q8_0, b, 5, 4, 0, NULL, POOLS[2]));
+    for (int m = 0; m < 5; m++)
+        for (int n = 0; n < 4; n++) CHECK(y[m * 4 + n] == b[n]);
+    CHECK(tc_linear_q(y, x, W, GGML_TYPE_Q8_0, NULL, 5, 4, 0, NULL, NULL));
+    for (int e = 0; e < 20; e++) CHECK(y[e] == 0.0f);
+}
+
+/* The scale edges again, through both kernel paths (GEMV and panel): against
+ * the reference on the usual scale, non-finite only as non-finite. */
+static void section_kernel_edges(tally_t *t)
+{
+    static const uint16_t scales[] = {
+        0x0000, 0x8000, 0x7BFF, 0xFBFF, 0x0001, 0x03FF, 0x0400, 0x7C00, 0x7E00,
+    };
+    enum { N = 5, K = 64 };
+    signed char q[32];
+    for (int j = 0; j < 32; j++) q[j] = (signed char)(j % 2 ? 127 - j : -128 + j);
+    q[5] = 0;
+    for (size_t c = 0; c < sizeof scales / sizeof scales[0]; c++)
+        for (int M = 1; M <= 5; M += 4) {                  /* GEMV, then panel */
+            unsigned char W[N * 2 * 34];
+            for (int blk = 0; blk < N * 2; blk++) put_q8_0_block(W + blk * 34, scales[c], q);
+            float x[5 * K], wf[N * K], yr[5 * N], yk[5 * N], sc[4 * K];
+            fill(x, (size_t)M * K);
+            CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q8_0, NULL, M, N, K));
+            CHECK(tc_linear_q(yk, x, W, GGML_TYPE_Q8_0, NULL, M, N, K, sc, NULL));
+            CHECK(tc_dequant(wf, W, (size_t)N * K, GGML_TYPE_Q8_0));
+            tally(t, yk, yr, x, wf, NULL, M, N, K);
+        }
+}
+
 int main(void)
 {
     A = arena_create(64u << 20, "test-quant");
@@ -387,6 +591,19 @@ int main(void)
 
     section_shapes();
     section_unsupported();
+
+    /* ---- the optimized kernel ---- */
+    for (int i = 0; i < N_POOLS; i++) {
+        POOLS[i] = tc_pool_create(POOL_SIZES[i]);
+        CHECK(POOLS[i] != NULL);
+        if (POOLS[i] == NULL) return 1;
+    }
+    section_kernel(GGML_TYPE_Q8_0, "Q8_0");
+    tally_t tk = { 0, 0, 0, 0.0, 0.0, 0 };
+    section_kernel_edges(&tk);
+    report("Q8_0 kernel, scale edges", &tk, TOL_KERNEL);
+    section_kernel_contract();
+    for (int i = 0; i < N_POOLS; i++) tc_pool_destroy(POOLS[i]);
 
     arena_destroy(&A);
     TT_DONE();

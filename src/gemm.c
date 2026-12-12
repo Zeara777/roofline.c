@@ -1,11 +1,42 @@
 #include "gemm.h"
 
 #include "ops.h"
+#include "quant.h"
+
+/* One 4-row panel of decoded weights per thread, when there are enough rows
+ * of x to reuse it. Not ISA-dependent, for mha.h's reason: a caller's arena
+ * budget must not change shape with the ISA. */
+size_t tc_linear_q_scratch_floats(int M, int K, int n_threads)
+{
+    if (M < 4 || K <= 0 || n_threads <= 0) return 0;
+    return 4u * (size_t)K * (size_t)n_threads;
+}
+
+/* What tc_linear_q refuses, before any kernel runs; shared by both ISAs. K = 0
+ * is an empty sum on every path: y is the bias, or zero, as the reference. */
+static bool qlinear_prologue(float *y, const void *W, ggml_type_t wt,
+                             const float *bias, int M, int N, int K,
+                             const float *scratch, int n_threads, bool *done)
+{
+    *done = false;
+    if (!tc_quant_supported(wt) || M < 0 || N < 0 || K < 0) return false;
+    if (K != 0 && tc_quant_row_bytes(wt, K) == 0) return false;
+    if (tc_linear_q_scratch_floats(M, K, n_threads) != 0 && scratch == NULL) return false;
+    if (W == NULL && K != 0 && N != 0) return false;
+    if (K == 0) {
+        for (size_t m = 0; m < (size_t)M; m++)
+            for (size_t n = 0; n < (size_t)N; n++)
+                y[m * (size_t)N + n] = bias != NULL ? bias[n] : 0.0f;
+        *done = true;
+    }
+    return true;
+}
 
 #if defined(__ARM_NEON)
 
 #include <arm_neon.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Dot product of two contiguous K-vectors — the edge kernel, for the rows and
  * columns a 4x4 tile does not cover. Four accumulators so the FMA pipeline is
@@ -188,6 +219,193 @@ void tc_linear(float *y, const float *x, const float *W, const float *bias,
     gemm_bt(y, x, W, bias, M, N, K, pool);
 }
 
+/* ---- quantized weights ---------------------------------------------------
+ *
+ * Q8_0: { f16 d; int8 qs[32]; }, w = d * q. Decoded four lanes at a time:
+ * int8 -> int16 -> int32 -> fp32, times d. Both conversions are exact and so
+ * is the product (quant.h), so each lane holds exactly the weight dequant.c
+ * would have written to memory — which is what lets these functions follow
+ * tile_4x4 and dot_k's accumulation order and land on their bits. */
+
+/* The f16 scale, by the hardware conversion. Exact for every finite value and
+ * infinity, as tc_f16_to_f32 is; a NaN stays a NaN (quieted, where the
+ * software path keeps a signaling payload — no result here depends on one). */
+static inline float32x4_t q8_0_scale(const unsigned char *blk)
+{
+    uint16_t h;
+    memcpy(&h, blk, sizeof h);
+    return vdupq_laneq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
+}
+
+/* Sixteen weights of one block: qs[0..15] -> w0 (0..3) .. w3 (12..15). */
+#define Q8_DECODE16(qs, d, w0, w1, w2, w3) do {                               \
+        const int8x16_t q_ = vld1q_s8(qs);                                    \
+        const int16x8_t lo_ = vmovl_s8(vget_low_s8(q_));                      \
+        const int16x8_t hi_ = vmovl_high_s8(q_);                              \
+        w0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_))), d);      \
+        w1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lo_)), d);               \
+        w2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_))), d);      \
+        w3 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(hi_)), d);               \
+    } while (0)
+
+/* One row of K weights into dst — the panel path. */
+static void q8_0_decode_row(float *dst, const unsigned char *row, size_t K)
+{
+    for (size_t b = 0; b < K / 32; b++) {
+        const unsigned char *blk = row + b * 34;
+        const float32x4_t d = q8_0_scale(blk);
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        float *o = dst + b * 32;
+        float32x4_t w0, w1, w2, w3;
+        Q8_DECODE16(qs, d, w0, w1, w2, w3);
+        vst1q_f32(o, w0);      vst1q_f32(o + 4, w1);
+        vst1q_f32(o + 8, w2);  vst1q_f32(o + 12, w3);
+        Q8_DECODE16(qs + 16, d, w0, w1, w2, w3);
+        vst1q_f32(o + 16, w0); vst1q_f32(o + 20, w1);
+        vst1q_f32(o + 24, w2); vst1q_f32(o + 28, w3);
+    }
+}
+
+/* x . w for one row of W, decoded in registers — the GEMV path. dot_k's four
+ * accumulators fed in dot_k's order (K is whole blocks, so a multiple of 16
+ * and dot_k's 4-wide and scalar tails never run), hence dot_k's bits on the
+ * decoded row. */
+static float q8_0_dot(const float *a, const unsigned char *row, size_t K)
+{
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    for (size_t b = 0; b < K / 32; b++) {
+        const unsigned char *blk = row + b * 34;
+        const float32x4_t d = q8_0_scale(blk);
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        const float *ak = a + b * 32;
+        float32x4_t w0, w1, w2, w3;
+        Q8_DECODE16(qs, d, w0, w1, w2, w3);
+        s0 = vfmaq_f32(s0, vld1q_f32(ak),      w0);
+        s1 = vfmaq_f32(s1, vld1q_f32(ak + 4),  w1);
+        s2 = vfmaq_f32(s2, vld1q_f32(ak + 8),  w2);
+        s3 = vfmaq_f32(s3, vld1q_f32(ak + 12), w3);
+        Q8_DECODE16(qs + 16, d, w0, w1, w2, w3);
+        s0 = vfmaq_f32(s0, vld1q_f32(ak + 16), w0);
+        s1 = vfmaq_f32(s1, vld1q_f32(ak + 20), w1);
+        s2 = vfmaq_f32(s2, vld1q_f32(ak + 24), w2);
+        s3 = vfmaq_f32(s3, vld1q_f32(ak + 28), w3);
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+
+typedef struct {
+    float               *y;
+    const float         *x, *bias;          /* bias may be NULL              */
+    const unsigned char *W;
+    float               *scratch;           /* 4*K per thread, when M4 > 0   */
+    size_t               M, N, K, M4, N4;
+    size_t               row_bytes;
+    size_t               n_panels;          /* N4 / 4                        */
+    size_t               ppc;               /* panels per chunk              */
+    size_t               n_panel_chunks;
+} qlin_job_t;
+
+/* Output columns n0..n0+3 for every row of x. gemm_chunk's body, with B's
+ * four rows decoded first (M >= 4) or straight off the blocks (M < 4). */
+static void qlin_panel(const qlin_job_t *j, size_t n0, int tid)
+{
+    const size_t Ms = j->M, Ns = j->N, Ks = j->K, M4 = j->M4;
+    const float *X = j->x;
+    float *Y = j->y;
+    const unsigned char *w0 = j->W + (n0 + 0) * j->row_bytes,
+                        *w1 = j->W + (n0 + 1) * j->row_bytes,
+                        *w2 = j->W + (n0 + 2) * j->row_bytes,
+                        *w3 = j->W + (n0 + 3) * j->row_bytes;
+    if (M4 > 0) {
+        float *b0 = j->scratch + (size_t)tid * 4 * Ks;
+        float *b1 = b0 + Ks, *b2 = b1 + Ks, *b3 = b2 + Ks;
+        q8_0_decode_row(b0, w0, Ks);
+        q8_0_decode_row(b1, w1, Ks);
+        q8_0_decode_row(b2, w2, Ks);
+        q8_0_decode_row(b3, w3, Ks);
+        for (size_t m0 = 0; m0 < M4; m0 += 4)
+            tile_4x4(Y + m0 * Ns + n0, Ns,
+                     X + (m0 + 0) * Ks, X + (m0 + 1) * Ks,
+                     X + (m0 + 2) * Ks, X + (m0 + 3) * Ks,
+                     b0, b1, b2, b3, Ks);
+        for (size_t m = M4; m < Ms; m++) {
+            const float *a = X + m * Ks;
+            float *c = Y + m * Ns + n0;
+            c[0] = dot_k(a, b0, Ks);
+            c[1] = dot_k(a, b1, Ks);
+            c[2] = dot_k(a, b2, Ks);
+            c[3] = dot_k(a, b3, Ks);
+        }
+    } else {
+        for (size_t m = 0; m < Ms; m++) {
+            const float *a = X + m * Ks;
+            float *c = Y + m * Ns + n0;
+            c[0] = q8_0_dot(a, w0, Ks);
+            c[1] = q8_0_dot(a, w1, Ks);
+            c[2] = q8_0_dot(a, w2, Ks);
+            c[3] = q8_0_dot(a, w3, Ks);
+        }
+    }
+    if (j->bias != NULL) {
+        const float y0 = j->bias[n0], y1 = j->bias[n0 + 1],
+                    y2 = j->bias[n0 + 2], y3 = j->bias[n0 + 3];
+        for (size_t m = 0; m < Ms; m++) {
+            float *c = Y + m * Ns + n0;
+            c[0] += y0; c[1] += y1; c[2] += y2; c[3] += y3;
+        }
+    }
+}
+
+/* A chunk is `ppc` consecutive panels, or — the last chunk, when N % 4 != 0 —
+ * the 1..3 tail columns, each a q8_0_dot per row as gemm_chunk's tail is a
+ * dot_k. Chunks partition the columns of y; no reduction is split. */
+static void qlin_chunk(void *ctx, int chunk, int tid)
+{
+    const qlin_job_t *j = ctx;
+    if ((size_t)chunk < j->n_panel_chunks) {
+        const size_t p0 = (size_t)chunk * j->ppc;
+        const size_t p1 = p0 + j->ppc < j->n_panels ? p0 + j->ppc : j->n_panels;
+        for (size_t p = p0; p < p1; p++) qlin_panel(j, p * 4, tid);
+        return;
+    }
+    for (size_t n = j->N4; n < j->N; n++) {
+        const unsigned char *w = j->W + n * j->row_bytes;
+        for (size_t m = 0; m < j->M; m++)
+            j->y[m * j->N + n] = q8_0_dot(j->x + m * j->K, w, j->K);
+    }
+    if (j->bias != NULL)
+        for (size_t m = 0; m < j->M; m++)
+            for (size_t n = j->N4; n < j->N; n++) j->y[m * j->N + n] += j->bias[n];
+}
+
+bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
+                 const float *bias, int M, int N, int K,
+                 float *scratch, tc_pool_t *pool)
+{
+    bool done;
+    if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
+        return false;
+    if (done || M == 0 || N == 0) return true;
+
+    qlin_job_t j;
+    j.y = y; j.x = x; j.bias = bias;
+    j.W = (const unsigned char *)W;
+    j.scratch = scratch;
+    j.M = (size_t)M; j.N = (size_t)N; j.K = (size_t)K;
+    j.M4 = j.M & ~(size_t)3;
+    j.N4 = j.N & ~(size_t)3;
+    j.row_bytes = tc_quant_row_bytes(wt, K);
+    j.n_panels = j.N4 / 4;
+    /* A GEMV panel is ~1 us of work at K = 4096; eight of them per claim keep
+     * the atomic well under the work. With M >= 4 a panel is M times longer
+     * and one per claim is gemm_chunk's choice. Neither changes a bit. */
+    j.ppc = j.M4 > 0 ? 1 : 8;
+    j.n_panel_chunks = (j.n_panels + j.ppc - 1) / j.ppc;
+    const int n_chunks = (int)j.n_panel_chunks + (j.N4 != j.N ? 1 : 0);
+    tc_pool_run(pool, qlin_chunk, &j, n_chunks);
+    return true;
+}
+
 #else /* no kernel written for this ISA yet — see gemm.h */
 
 void tc_gemm(float *C, const float *A, const float *B,
@@ -206,6 +424,17 @@ void tc_linear(float *y, const float *x, const float *W, const float *bias,
             float *row = y + m * (size_t)N;
             for (size_t n = 0; n < (size_t)N; n++) row[n] += bias[n];
         }
+}
+
+bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
+                 const float *bias, int M, int N, int K,
+                 float *scratch, tc_pool_t *pool)
+{
+    bool done;
+    if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
+        return false;
+    if (done) return true;
+    return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
 }
 
 #endif /* __ARM_NEON */
