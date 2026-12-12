@@ -164,16 +164,16 @@ mark is reported rather than guessed.
 | `core/arena` | **built**, 54 checks, clean under ASAN+UBSan |
 | `io/gguf` | **built**, 74 checks, verified against a 4.58 GiB model; a block type's *rows* must be whole blocks (2026-12-12; it checked only the total) |
 | `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
-| `core/pool` threading | **built**, 135 checks and clean under TSAN; chunks claimed from an atomic counter (4 P + 4 E cores), 2 µs per dispatch MEASURED; NULL means "run inline" |
-| `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 375.3 GFLOP/s on 8 threads = 85.6% of the same-run 8-thread peak; the ViT forward's matmuls run through it |
+| `core/pool` threading | **built**, 135 checks and clean under TSAN; chunks claimed from an atomic counter (4 P + 4 E cores), 1 µs per dispatch MEASURED (quiet, 2026-12-12; 2 µs loaded); NULL means "run inline" |
+| `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 374.5 GFLOP/s on 8 threads = 76.8% of the same-run 8-thread peak (median of three quiet `make flops`, 2026-12-12; 85.6% on 11-06 was against a load-depressed peak); the ViT forward's matmuls run through it |
 | `quant/` dequant | **built** for F32 (zero-copy), F16, Q8_0 and Q4_K — for a block type it is a gate's other half, not the forward's path |
 | `quant/` reference | **built**: `tc_ref_linear_q` (`src/quant.c`), the definition of a Q8_0 or Q4_K weight times fp32 activations, read from the blocks in place; gated against dequantize + `tc_ref_linear` at 8e-7 of sum\|x·w\| against a measured 8.2e-8 (Q8_0) and 7.7e-8 (Q4_K); the Q4_K scale packing checked against a separate encoder on all 64 codes × 8 slots; on real blocks (opt-in, `TC_REAL_GGUF`) every one of 24,576 Llama-3.1-8B Q4_K superblocks carries ggml's quantizer fingerprint (top 6-bit code 63) |
-| `gemm` quantized kernel | **built** for Q8_0 and Q4_K: `tc_linear_q`, blocks decoded in registers (GEMV) or into a 4-row L1 panel swept by the fp32 tile (M ≥ 4); gated against `tc_ref_linear_q` at 6e-6 of sum\|x·w\| against a measured 4.8e-7 / 4.6e-7, bit-identical to `tc_linear` on the dequantized matrix and across pools of 1–8; GEMM 0.99–1.01x the fp32 kernel for both; GEMV on 8 threads 52.0 GB/s of weights (Q8_0, 84% of the measured 62) and 23.1 GB/s (Q4_K, 37%: decode-bound) — loaded machine, to be re-measured; Q6_K refused |
-| `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; 187.2 GFLOP/s on 8 threads = 42.7% of the same-run 8-thread peak; the ViT forward's attention runs through it |
+| `gemm` quantized kernel | **built** for Q8_0 and Q4_K: `tc_linear_q`, blocks decoded in registers (GEMV) or into a 4-row L1 panel swept by the fp32 tile (M ≥ 4); gated against `tc_ref_linear_q` at 6e-6 of sum\|x·w\| against a measured 4.8e-7 / 4.6e-7, bit-identical to `tc_linear` on the dequantized matrix and across pools of 1–8; GEMM 0.98–1.00x the fp32 kernel for both; GEMV on 8 threads 52.1 GB/s of weights (Q8_0, 84% of the measured 62) and 23.2 GB/s (Q4_K, 37%: decode-bound) — median of three quiet `make flops`, 2026-12-12; Q6_K refused |
+| `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 43.1–47.6 GFLOP/s one thread over runs = 42–47% of the same-run peak, 5.5x the reference; 186.7 GFLOP/s on 8 threads = 38.3% of the same-run 8-thread peak (quiet, 2026-12-12); the ViT forward's attention runs through it |
 | `models/vit` | **built**, 42 checks; fp32 embedding cosine 0.999999919 vs PyTorch; five taps and the embedding bit-identical between one thread and a pool of every CPU |
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
-| `tc-flops` | **built**; fp32 peak 100.2–102.0 GFLOP/s /thread, 433.9–456.8 /chip over runs; ridge ~7.0–7.4 flops/byte |
+| `tc-flops` | **built**; fp32 peak 101.8–102.1 GFLOP/s /thread, 473.7–496.9 /chip (median 487.4) over three quiet runs on 2026-12-12; ridge 7.6–8.0 flops/byte; loaded runs read 433.9–456.8 |
 | Unicode tables | generated, not yet wired up |
 | `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |
 | `io/` ppm decoder | **built**, 93 checks; P6/P5 only, strict header, gated against the preprocessing fixture |
@@ -200,8 +200,9 @@ matmuls 1.89 s (67%), attention 0.14 s, GELU's `erff` 0.07 s, layernorm and the
 residual adds 0.04 s. The one thread was the big remaining multiple (the chip
 peak is a measured 4.3–4.5x one core), and on 2026-11-06 it was spent:
 `src/pool.c` runs both kernels on all eight cores and the forward is
-**0.55–0.59 s** (best of 7 and of 39 resident forwards, `tc-encode --repeat`),
-a 4.1x, with the bits unchanged. The same profile on the eight-thread forward
+**0.52 s** (best of 40 resident forwards, 0.521–0.528 across them,
+`tc-encode --threads=8 --repeat=41`, quiet machine, 2026-12-12, built at
+`d0f5214`), a 4.3x against 2.24 s on one thread, with the bits unchanged. The same profile on the eight-thread forward
 then showed the reference norms, GELU and adds at 16–18% of its *wall* time —
 seven workers asleep while one thread ran them — so they now run on the pool
 too, as the reference kernels called on row ranges; that took the forward from
@@ -211,7 +212,14 @@ time, for single-thread work: wall time also counts any time the machine spends
 asleep, and on 8 GiB it counts re-faulting a mapping that did not stay
 resident — both were visible in these measurements. For the pool, wall time is
 the metric and CPU time beside it says what the parallelism actually was
-(7.0–7.3x of CPU for a 4.1x wall speedup: the efficiency cores and the spin).
+(7.9x of CPU for a 4.3x wall speedup on a quiet machine: the efficiency cores
+and the spin). The forward's ~0.075 s over the kernel sum (0.449 s, DERIVED from
+the one shape `tc-flops` times) was attributed on 2026-12-12 by timing each op
+inside the forward (a scratch copy of `tc_vit_encode`, memcmp-identical to it;
+the numbers are in the commit that changed this paragraph): +0.038 s the
+matmuls, which run below that one shape's best-of-5 figure; +0.034 s the
+row-wise reference ops (GELU 0.022 of it); +0.003 s attention; +0.002 s patch
+embedding and projection. Pool wake-ups and page faults are each under 0.002 s.
 
 The GGUF reader's correctness argument is worth recording: across 292 tensors of
 a real Llama-3.1-8B Q4_K_M file, tensor payloads tile the data section exactly —
