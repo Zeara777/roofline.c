@@ -8,7 +8,7 @@
 # Exact versions, captured 2026-09-07 from a working .venv on macOS arm64
 # (~600 MB total; the 2-3 GB figure people quote is a Linux/CUDA build).
 #
-#     python3 -m venv .venv
+#     python3.12 -m venv .venv        # Python 3.11 or newer; 3.12 is what is tested
 #     .venv/bin/pip install -r requirements.txt
 #
 # ⚠️ NOT YET HASH-PINNED. Exact versions stop the common case — a dependency
@@ -22,17 +22,26 @@
 # Left undone deliberately rather than faked: writing hashes I derived from an
 # already-installed tree would attest to nothing.
 #
-# Repinned 2026-12-12 against OSV: certifi and setuptools, wheels only, each
-# release 14+ days old. pillow (fix 13.0.0) and filelock (fixes 4.2.1-4.3.0)
-# stay: those fixes need Python >= 3.11 and this .venv is 3.10. filelock 4.0.x
-# and 4.1.0 still install on 3.10 but carry MORE advisories than 3.32.5.
-# Pillow 13 also changes the resize pass order for tall images (src/image.c).
+# Repinned 2026-12-12 against OSV, wheels only, each release 14+ days old:
+# certifi and setuptools first, then pillow 12.3.0 -> 13.0.0 and filelock
+# 3.32.5 -> 4.3.0. The last two need Python >= 3.11, so the .venv moved from
+# Python 3.10 to 3.12. exceptiongroup is gone with that move: anyio asks for
+# it only below Python 3.11.
+#
+# MEASURED after the move: ops.gguf, image.gguf and photo.ppm regenerate
+# byte-equal, and the open_clip cross-check is exact.
+#
+# MEASURED, and NOT covered by a fixture: Pillow 13 resizes in another pass
+# order than 12.3 when a portrait taller than 2:1 is scaled down. On 400
+# random sizes the two versions differ on 12, and those 12 are all of that
+# shape. On random noise, 23-31 % of the bytes of the kept 224x224 crop differ,
+# by up to 23 of 255. src/image.c ports the 12.3 order, so for such images the
+# engine still equals Pillow 12.3 and does not equal Pillow 13.
 
 anyio==4.15.1
 certifi==2026.11.20
 click==8.5.0
-exceptiongroup==1.3.1
-filelock==3.32.5
+filelock==4.3.0
 fsspec==2026.7.0
 ftfy==6.3.1
 h11==0.16.0
@@ -48,7 +57,7 @@ networkx==3.4.2
 numpy==2.2.6
 open_clip_torch==3.3.0
 packaging==26.3
-pillow==12.3.0
+pillow==13.0.0
 PyYAML==6.0.3
 regex==2026.9.3
 safetensors==0.8.0
