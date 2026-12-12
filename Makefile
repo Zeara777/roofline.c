@@ -54,7 +54,7 @@ ifdef TSAN
 endif
 
 LIB_SRC  := src/arena.c src/gguf.c src/ops.c src/pool.c src/gemm.c src/mha.c \
-            src/dequant.c src/vit.c src/image.c src/ppm.c
+            src/dequant.c src/quant.c src/vit.c src/image.c src/ppm.c
 LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 
 TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c tools/tc_flops.c
@@ -72,7 +72,7 @@ endif
 
 TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_pool.c \
             tests/test_gemm.c tests/test_mha.c tests/test_vit.c tests/test_image.c \
-            tests/test_ppm.c
+            tests/test_ppm.c tests/test_quant.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
 .PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards

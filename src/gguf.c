@@ -279,10 +279,16 @@ static bool parse_tensor(gguf_t *g, cur_t *c, gguf_tensor_t *t)
         t->data   = NULL;
         return true;
     }
-    if (t->n_elem % ti->blck != 0)
-        return fail(g, "%.*s: %llu elements is not a multiple of the %s block size %u",
+    /* The ROW, not just the tensor, must be whole blocks: ggml quantizes each
+     * row separately and a block never straddles two of them. Checking only
+     * n_elem let a [16, 4] Q8_0 tensor through — 64 elements, two blocks —
+     * whose rows a kernel would then read half a block out of step. dims[0]
+     * divisible implies n_elem divisible, so this is the whole check. */
+    if (t->dims[0] % ti->blck != 0)
+        return fail(g, "%.*s: rows of %llu elements are not a multiple of the "
+                       "%s block size %u",
                     (int)t->name.len, t->name.ptr,
-                    (unsigned long long)t->n_elem, ti->name, ti->blck);
+                    (unsigned long long)t->dims[0], ti->name, ti->blck);
 
     t->nbytes = (t->n_elem / ti->blck) * ti->size;
     return true;

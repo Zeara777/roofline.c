@@ -251,8 +251,26 @@ on.
 
 **`dequant.c`** — the seam between whatever type a file stores and the fp32 the
 kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
-converted once into the arena. Quantized types land here next, with the same
-signature.
+converted once into the arena. Q8_0 converts here too, but for a block type
+this is not the forward's path — converting a whole tensor costs `params × 4`
+bytes whatever it was stored as, which is the entire memory win thrown away.
+It is the other half of the quantized kernels' gate.
+
+**`quant.c`** — the definition of a quantized linear: `tc_ref_linear_q`, a
+Q8_0 weight matrix times fp32 activations, reading the 34-byte blocks in place
+— one weight decoded per multiply, element-indexed so it reads like the format
+description. Every Q8_0 weight is exact in fp32 (an f16 scale times an int8 is
+at most 19 significant bits), so the reference computes exactly the products
+"dequantize, then `tc_ref_linear`" computes, in the same order. It is still not
+bit-identical to that at `-O2`, and the reason is worth knowing: the compiler
+vectorizes `tc_ref_gemm`'s multiplies and rounds each product before adding it,
+but fuses the multiply-add in this loop. At `-O1` the two agree to the bit.
+So the gate is a tolerance on the scale that rounding lives on — |Δ| over
+Σ|x·w| — at 8e-7 against a measured 8.2e-8. Its reading of the format was
+checked once against ggml's own writer: a synthetic F32 model quantized by the
+`llama-quantize` that ships with Ollama gave 671,744 Q8_0 weights whose every
+scale and code matched a re-derivation of ggml's quantizer (a session check,
+not a committed gate — it needs that binary).
 
 **`vit.c`** — the CLIP vision transformer forward pass, end to end: patch embed,
 24 pre-LN blocks, CLS pooling, projection. On BioCLIP-2 (ViT-L/14) the
