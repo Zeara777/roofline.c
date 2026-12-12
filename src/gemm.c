@@ -221,6 +221,9 @@ void tc_linear(float *y, const float *x, const float *W, const float *bias,
 
 /* ---- quantized weights ---------------------------------------------------
  *
+ * Each format has two primitives: decode a row into fp32 (the panel path)
+ * and dot a row against x without storing it (the GEMV path).
+ *
  * Q8_0: { f16 d; int8 qs[32]; }, w = d * q. Decoded four lanes at a time:
  * int8 -> int16 -> int32 -> fp32, times d. Both conversions are exact and so
  * is the product (quant.h), so each lane holds exactly the weight dequant.c
@@ -293,6 +296,117 @@ static float q8_0_dot(const float *a, const unsigned char *row, size_t K)
     return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
 }
 
+/* Q4_K: 144-byte superblocks (layout in quant.h). Per 64-weight group g, the
+ * 32 bytes at qs + 32g give sub-block 2g its low nibbles and 2g+1 its high
+ * ones; each sub-block's 32 weights share d1 = d*sc and m1 = dmin*m. A weight
+ * is decoded as fma(q, d1, -m1): d1*q is exact (quant.h), so the fused form
+ * rounds once, at the subtraction, exactly where the reference does — one
+ * instruction where a multiply and a subtract would also give these bits. */
+
+/* d and dmin, both f16, by one hardware conversion. */
+static inline void q4_k_dmin(const unsigned char *blk, float *d, float *dmin)
+{
+    uint32_t both;
+    memcpy(&both, blk, sizeof both);
+    const float32x4_t f = vcvt_f32_f16(vreinterpret_f16_u32(vdup_n_u32(both)));
+    *d = vgetq_lane_f32(f, 0);
+    *dmin = vgetq_lane_f32(f, 1);
+}
+
+/* Sixteen nibble values (0..15, one per byte of n) -> w0 .. w3. */
+#define Q4_DECODE16(n, d1, nm1, w0, w1, w2, w3) do {                          \
+        const uint16x8_t lo_ = vmovl_u8(vget_low_u8(n));                      \
+        const uint16x8_t hi_ = vmovl_high_u8(n);                              \
+        w0 = vfmaq_f32(nm1, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo_))), d1); \
+        w1 = vfmaq_f32(nm1, vcvtq_f32_u32(vmovl_high_u16(lo_)), d1);         \
+        w2 = vfmaq_f32(nm1, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi_))), d1); \
+        w3 = vfmaq_f32(nm1, vcvtq_f32_u32(vmovl_high_u16(hi_)), d1);         \
+    } while (0)
+
+/* Sub-block s's d1 and -m1, broadcast. */
+static inline void q4_k_sub(const unsigned char *blk, unsigned s, float d, float dmin,
+                            float32x4_t *d1, float32x4_t *nm1)
+{
+    unsigned sc, m;
+    tc_q4_k_scale_min(blk + 4, s, &sc, &m);
+    *d1  = vdupq_n_f32(d * (float)sc);
+    *nm1 = vdupq_n_f32(-(dmin * (float)m));
+}
+
+static void q4_k_decode_row(float *dst, const unsigned char *row, size_t K)
+{
+    const uint8x16_t low4 = vdupq_n_u8(0x0F);
+    for (size_t b = 0; b < K / 256; b++) {
+        const unsigned char *blk = row + b * 144;
+        float d, dmin;
+        q4_k_dmin(blk, &d, &dmin);
+        for (unsigned g = 0; g < 4; g++) {
+            float32x4_t da, na, db, nb, w0, w1, w2, w3;
+            q4_k_sub(blk, 2 * g, d, dmin, &da, &na);
+            q4_k_sub(blk, 2 * g + 1, d, dmin, &db, &nb);
+            const uint8x16_t v0 = vld1q_u8(blk + 16 + 32 * g);
+            const uint8x16_t v1 = vld1q_u8(blk + 16 + 32 * g + 16);
+            float *o = dst + b * 256 + g * 64;
+            Q4_DECODE16(vandq_u8(v0, low4), da, na, w0, w1, w2, w3);
+            vst1q_f32(o, w0);      vst1q_f32(o + 4, w1);
+            vst1q_f32(o + 8, w2);  vst1q_f32(o + 12, w3);
+            Q4_DECODE16(vandq_u8(v1, low4), da, na, w0, w1, w2, w3);
+            vst1q_f32(o + 16, w0); vst1q_f32(o + 20, w1);
+            vst1q_f32(o + 24, w2); vst1q_f32(o + 28, w3);
+            Q4_DECODE16(vshrq_n_u8(v0, 4), db, nb, w0, w1, w2, w3);
+            vst1q_f32(o + 32, w0); vst1q_f32(o + 36, w1);
+            vst1q_f32(o + 40, w2); vst1q_f32(o + 44, w3);
+            Q4_DECODE16(vshrq_n_u8(v1, 4), db, nb, w0, w1, w2, w3);
+            vst1q_f32(o + 48, w0); vst1q_f32(o + 52, w1);
+            vst1q_f32(o + 56, w2); vst1q_f32(o + 60, w3);
+        }
+    }
+}
+
+/* x . w for one Q4_K row, decoded in registers, in dot_k's order. */
+static float q4_k_dot(const float *a, const unsigned char *row, size_t K)
+{
+    const uint8x16_t low4 = vdupq_n_u8(0x0F);
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    for (size_t b = 0; b < K / 256; b++) {
+        const unsigned char *blk = row + b * 144;
+        float d, dmin;
+        q4_k_dmin(blk, &d, &dmin);
+        for (unsigned g = 0; g < 4; g++) {
+            float32x4_t da, na, db, nb, w0, w1, w2, w3;
+            q4_k_sub(blk, 2 * g, d, dmin, &da, &na);
+            q4_k_sub(blk, 2 * g + 1, d, dmin, &db, &nb);
+            const uint8x16_t v0 = vld1q_u8(blk + 16 + 32 * g);
+            const uint8x16_t v1 = vld1q_u8(blk + 16 + 32 * g + 16);
+            const float *ak = a + b * 256 + g * 64;
+            Q4_DECODE16(vandq_u8(v0, low4), da, na, w0, w1, w2, w3);
+            s0 = vfmaq_f32(s0, vld1q_f32(ak),      w0);
+            s1 = vfmaq_f32(s1, vld1q_f32(ak + 4),  w1);
+            s2 = vfmaq_f32(s2, vld1q_f32(ak + 8),  w2);
+            s3 = vfmaq_f32(s3, vld1q_f32(ak + 12), w3);
+            Q4_DECODE16(vandq_u8(v1, low4), da, na, w0, w1, w2, w3);
+            s0 = vfmaq_f32(s0, vld1q_f32(ak + 16), w0);
+            s1 = vfmaq_f32(s1, vld1q_f32(ak + 20), w1);
+            s2 = vfmaq_f32(s2, vld1q_f32(ak + 24), w2);
+            s3 = vfmaq_f32(s3, vld1q_f32(ak + 28), w3);
+            Q4_DECODE16(vshrq_n_u8(v0, 4), db, nb, w0, w1, w2, w3);
+            s0 = vfmaq_f32(s0, vld1q_f32(ak + 32), w0);
+            s1 = vfmaq_f32(s1, vld1q_f32(ak + 36), w1);
+            s2 = vfmaq_f32(s2, vld1q_f32(ak + 40), w2);
+            s3 = vfmaq_f32(s3, vld1q_f32(ak + 44), w3);
+            Q4_DECODE16(vshrq_n_u8(v1, 4), db, nb, w0, w1, w2, w3);
+            s0 = vfmaq_f32(s0, vld1q_f32(ak + 48), w0);
+            s1 = vfmaq_f32(s1, vld1q_f32(ak + 52), w1);
+            s2 = vfmaq_f32(s2, vld1q_f32(ak + 56), w2);
+            s3 = vfmaq_f32(s3, vld1q_f32(ak + 60), w3);
+        }
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+
+typedef void  (*q_decode_fn)(float *dst, const unsigned char *row, size_t K);
+typedef float (*q_dot_fn)(const float *a, const unsigned char *row, size_t K);
+
 typedef struct {
     float               *y;
     const float         *x, *bias;          /* bias may be NULL              */
@@ -303,6 +417,8 @@ typedef struct {
     size_t               n_panels;          /* N4 / 4                        */
     size_t               ppc;               /* panels per chunk              */
     size_t               n_panel_chunks;
+    q_decode_fn          decode_row;        /* the format's two primitives   */
+    q_dot_fn             dot;
 } qlin_job_t;
 
 /* Output columns n0..n0+3 for every row of x. gemm_chunk's body, with B's
@@ -319,10 +435,10 @@ static void qlin_panel(const qlin_job_t *j, size_t n0, int tid)
     if (M4 > 0) {
         float *b0 = j->scratch + (size_t)tid * 4 * Ks;
         float *b1 = b0 + Ks, *b2 = b1 + Ks, *b3 = b2 + Ks;
-        q8_0_decode_row(b0, w0, Ks);
-        q8_0_decode_row(b1, w1, Ks);
-        q8_0_decode_row(b2, w2, Ks);
-        q8_0_decode_row(b3, w3, Ks);
+        j->decode_row(b0, w0, Ks);
+        j->decode_row(b1, w1, Ks);
+        j->decode_row(b2, w2, Ks);
+        j->decode_row(b3, w3, Ks);
         for (size_t m0 = 0; m0 < M4; m0 += 4)
             tile_4x4(Y + m0 * Ns + n0, Ns,
                      X + (m0 + 0) * Ks, X + (m0 + 1) * Ks,
@@ -340,10 +456,10 @@ static void qlin_panel(const qlin_job_t *j, size_t n0, int tid)
         for (size_t m = 0; m < Ms; m++) {
             const float *a = X + m * Ks;
             float *c = Y + m * Ns + n0;
-            c[0] = q8_0_dot(a, w0, Ks);
-            c[1] = q8_0_dot(a, w1, Ks);
-            c[2] = q8_0_dot(a, w2, Ks);
-            c[3] = q8_0_dot(a, w3, Ks);
+            c[0] = j->dot(a, w0, Ks);
+            c[1] = j->dot(a, w1, Ks);
+            c[2] = j->dot(a, w2, Ks);
+            c[3] = j->dot(a, w3, Ks);
         }
     }
     if (j->bias != NULL) {
@@ -357,7 +473,7 @@ static void qlin_panel(const qlin_job_t *j, size_t n0, int tid)
 }
 
 /* A chunk is `ppc` consecutive panels, or — the last chunk, when N % 4 != 0 —
- * the 1..3 tail columns, each a q8_0_dot per row as gemm_chunk's tail is a
+ * the 1..3 tail columns, each a format dot per row as gemm_chunk's tail is a
  * dot_k. Chunks partition the columns of y; no reduction is split. */
 static void qlin_chunk(void *ctx, int chunk, int tid)
 {
@@ -371,7 +487,7 @@ static void qlin_chunk(void *ctx, int chunk, int tid)
     for (size_t n = j->N4; n < j->N; n++) {
         const unsigned char *w = j->W + n * j->row_bytes;
         for (size_t m = 0; m < j->M; m++)
-            j->y[m * j->N + n] = q8_0_dot(j->x + m * j->K, w, j->K);
+            j->y[m * j->N + n] = j->dot(j->x + m * j->K, w, j->K);
     }
     if (j->bias != NULL)
         for (size_t m = 0; m < j->M; m++)
@@ -386,14 +502,12 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
         return false;
     if (done || M == 0 || N == 0) return true;
-    if (wt != GGML_TYPE_Q8_0) {
-        /* Q4_K has a definition but no NEON kernel yet: the definition runs,
-         * on the caller, as tc_gemm's untransposed case does. Correct and
-         * slow beats a guessed decode. */
-        return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
-    }
-
     qlin_job_t j;
+    switch (wt) {
+    case GGML_TYPE_Q8_0: j.decode_row = q8_0_decode_row; j.dot = q8_0_dot; break;
+    case GGML_TYPE_Q4_K: j.decode_row = q4_k_decode_row; j.dot = q4_k_dot; break;
+    default:             return false;    /* unreachable: the prologue refused it */
+    }
     j.y = y; j.x = x; j.bias = bias;
     j.W = (const unsigned char *)W;
     j.scratch = scratch;

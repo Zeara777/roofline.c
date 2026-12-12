@@ -168,7 +168,7 @@ mark is reported rather than guessed.
 | `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 375.3 GFLOP/s on 8 threads = 85.6% of the same-run 8-thread peak; the ViT forward's matmuls run through it |
 | `quant/` dequant | **built** for F32 (zero-copy), F16, Q8_0 and Q4_K — for a block type it is a gate's other half, not the forward's path |
 | `quant/` reference | **built**: `tc_ref_linear_q` (`src/quant.c`), the definition of a Q8_0 or Q4_K weight times fp32 activations, read from the blocks in place; gated against dequantize + `tc_ref_linear` at 8e-7 of sum\|x·w\| against a measured 8.2e-8 (Q8_0) and 7.7e-8 (Q4_K); the Q4_K scale packing checked against a separate encoder on all 64 codes × 8 slots; on real blocks (opt-in, `TC_REAL_GGUF`) every one of 24,576 Llama-3.1-8B Q4_K superblocks carries ggml's quantizer fingerprint (top 6-bit code 63) |
-| `gemm` quantized kernel | **built** for Q8_0: `tc_linear_q`, blocks decoded in registers (GEMV) or into a 4-row L1 panel swept by the fp32 tile (M ≥ 4); gated against `tc_ref_linear_q` at 6e-6 of sum\|x·w\| against a measured 5.7e-7, bit-identical to `tc_linear` on the dequantized matrix and across pools of 1–8; GEMV 50.6–51.5 GB/s of weights on 8 threads = 82–83% of the measured 62, GEMM 0.99–1.01x the fp32 kernel (loaded machine, to be re-measured) |
+| `gemm` quantized kernel | **built** for Q8_0 and Q4_K: `tc_linear_q`, blocks decoded in registers (GEMV) or into a 4-row L1 panel swept by the fp32 tile (M ≥ 4); gated against `tc_ref_linear_q` at 6e-6 of sum\|x·w\| against a measured 4.8e-7 / 4.6e-7, bit-identical to `tc_linear` on the dequantized matrix and across pools of 1–8; GEMM 0.99–1.01x the fp32 kernel for both; GEMV on 8 threads 52.0 GB/s of weights (Q8_0, 84% of the measured 62) and 23.1 GB/s (Q4_K, 37%: decode-bound) — loaded machine, to be re-measured; Q6_K refused |
 | `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; 187.2 GFLOP/s on 8 threads = 42.7% of the same-run 8-thread peak; the ViT forward's attention runs through it |
 | `models/vit` | **built**, 42 checks; fp32 embedding cosine 0.999999919 vs PyTorch; five taps and the embedding bit-identical between one thread and a pool of every CPU |
 | `tc-inspect` | **built** |
@@ -181,7 +181,8 @@ mark is reported rather than guessed.
 | Tensor descriptor | deferred by design until a graph needs it (`src/ops.h`) |
 | Everything else | planned — see `README.md` |
 
-Every check count above is what `make` printed on 2026-11-06. The scalar ViT
+Every check count above is what `make` printed on 2026-11-06, except `io/gguf`
+and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks; `make`: 6262). The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —
 which against the ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from
@@ -204,7 +205,8 @@ a 4.1x, with the bits unchanged. The same profile on the eight-thread forward
 then showed the reference norms, GELU and adds at 16–18% of its *wall* time —
 seven workers asleep while one thread ran them — so they now run on the pool
 too, as the reference kernels called on row ranges; that took the forward from
-0.65 to 0.55 s. What remains is the quantized kernels. Use user time, not wall
+0.65 to 0.55 s. On 2026-12-12 the quantized kernels followed (`tc_linear_q`,
+see README); no forward uses them yet. Use user time, not wall
 time, for single-thread work: wall time also counts any time the machine spends
 asleep, and on 8 GiB it counts re-faulting a mapping that did not stay
 resident — both were visible in these measurements. For the pool, wall time is

@@ -21,7 +21,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
-    the bits unchanged (encode 2.28 s → 0.55 s); quantized kernels next
+    the bits unchanged (encode 2.28 s → 0.55 s); Q8_0 / Q4_K kernels that read
+    the blocks in place, gated against their own reference
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
 05  training in C — every backward pass derived by hand   (companion binary)
@@ -155,8 +156,8 @@ to the single-thread run (`test_vit` gates that). The norms, GELU and residual
 adds are still the reference kernels, called unchanged on row ranges across the
 same pool: a profile of the eight-thread forward put them at 16–18% of its wall
 time, with seven workers asleep while the caller ran them, and that measurement
-is why ops worth 4% of a one-thread forward were worth touching. What is left of
-the gap is the quantized kernels — the stage's actual point.
+is why ops worth 4% of a one-thread forward were worth touching. The quantized
+kernels — the stage's actual point — are below, under `tc_linear_q`.
 
 **`tc-inspect`** — dumps a model's structure. Stage 01's first checkpoint.
 
@@ -232,35 +233,51 @@ rather than assuming.
 
 **`tc_linear_q`** (in `gemm.c`) — the stage's actual point: a linear whose
 weights stay in the blocks the file stores, so a Q8_0 matrix occupies 8.5 bits
-a weight in memory and is read at that size. Each chunk decodes only what it is
-about to use. For a GEMV (an LM's decode, M < 4) every weight is decoded in
-registers and consumed by the FMA that needs it; for M ≥ 4 a 4-row panel is
-decoded once into a per-thread L1 scratch and swept against every row of x by
-`tc_gemm`'s own tile. Because each decoded weight is exact and both paths add in
-the fp32 kernel's order, the result is the same bits as `tc_linear` on the
-dequantized matrix — gated with `memcmp`, beside the real gate against
-`tc_ref_linear_q` (6e-6 of Σ|x·w| against a measured 5.7e-7) and the usual
-`memcmp` across pools of 1, 2, 3, 4 and 8 threads.
+a weight in memory and a Q4_K one 4.5, and each is read at that size. Each
+chunk decodes only what it is about to use. For a GEMV (an LM's decode, M < 4)
+every weight is decoded in registers and consumed by the FMA that needs it; for
+M ≥ 4 a 4-row panel is decoded once into a per-thread L1 scratch and swept
+against every row of x by `tc_gemm`'s own tile. A Q4_K weight is decoded as
+one `fma(q, d·sc, −dmin·m)`: `d·sc·q` is exact, so that rounds once, where the
+reference's subtraction does. Because every decoded weight is exact and both
+paths add in the fp32 kernel's order, the result is the same bits as
+`tc_linear` on the dequantized matrix — gated with `memcmp`, beside the real
+gate against `tc_ref_linear_q` (6e-6 of Σ|x·w| against a measured 4.8e-7 for
+Q8_0, 4.6e-7 for Q4_K, 3.4e-7 on real Llama blocks) and the usual `memcmp`
+across pools of 1, 2, 3, 4 and 8 threads.
 
 ```
-$ ./build/tc-flops        # MEASURED 2026-12-12, loaded machine (load 5.7-6.3): to be re-measured
+$ ./build/tc-flops    # MEASURED 2026-12-12, two runs, load average 2.6-2.7: loaded machine, to be re-measured
   tc_linear_q — Q8_0 weights (8.50 bits each), decoded inside the loop
-    GEMV [1,4096] x [14336,4096]^T, 1 thread   21.09 GFLOP/s   11.2 GB/s of weights = 18.1% of 62.0
-    GEMV, 8 threads                   96.90 GFLOP/s   51.5 GB/s of weights = 83.0% of 62.0
-    GEMM [257,1024] x [4096,1024]^T, 1 thread  81.14 GFLOP/s  80.9% of peak, 0.99x tc_gemm fp32
-    GEMM, 8 threads                  371.13 GFLOP/s  79.9% of peak, 1.02x tc_gemm fp32
+    GEMV [1,4096] x [14336,4096]^T, 1 thread   20.77 GFLOP/s   11.0 GB/s of weights = 17.8% of 62.0
+    GEMV, 8 threads                   97.87 GFLOP/s   52.0 GB/s of weights = 83.9% of 62.0
+    GEMM [257,1024] x [4096,1024]^T, 1 thread  82.45 GFLOP/s  81.9% of peak, 1.01x tc_gemm fp32
+    GEMM, 8 threads                  368.65 GFLOP/s  78.2% of peak, 1.00x tc_gemm fp32
+  tc_linear_q — Q4_K weights (4.50 bits each), decoded inside the loop
+    GEMV [1,4096] x [28672,4096]^T, 1 thread   17.15 GFLOP/s    4.8 GB/s of weights =  7.8% of 62.0
+    GEMV, 8 threads                   82.24 GFLOP/s   23.1 GB/s of weights = 37.3% of 62.0
+    GEMM [257,1024] x [4096,1024]^T, 1 thread  81.70 GFLOP/s  81.1% of peak, 1.00x tc_gemm fp32
+    GEMM, 8 threads                  371.70 GFLOP/s  78.9% of peak, 1.01x tc_gemm fp32
   tc_linear — fp32 weights, the same GEMV, for the bytes the blocks save
-    GEMV [1,4096] x [4096,4096]^T, 8 threads   56.7 GB/s of weights = 91.4% of 62.0
+    GEMV [1,4096] x [4096,4096]^T, 8 threads   56.6 GB/s of weights = 91.3% of 62.0
 ```
 
-Two things there. On eight threads the Q8_0 GEMV streams weights at nearly
-the rate the fp32 GEMV does — 51 against 57 GB/s — so it is bandwidth-bound and
-its 3.76x fewer bytes are nearly all speedup: ~48 G weights/s against ~14.
-On ONE thread it is not: 11 GB/s, cpu/wall 1.00, because the decode is ~18
-SIMD operations per 16 weights and a P core issues 4 a cycle (DERIVED: ~11.4 G
-weights/s, which is what it does). A cheaper decode — the scale applied per
-block instead of per weight — would trade the bit-identity above for ~20%
-there; it was not done, because on the whole chip the decode is not the limit.
+Three things there. **The GEMM does not care**: at 257 rows the decode is
+1/257 of the work and both formats run at the fp32 kernel's rate, 0.99–1.01x,
+in about a quarter and a seventh of its memory. **The Q8_0 GEMV is bandwidth-bound on
+the chip**: 52 GB/s against the fp32 stream's 57, so its 3.76x fewer bytes are
+nearly all speedup — ~49 G weights/s against ~14. **The Q4_K GEMV is not**: 23 GB/s,
+37% of the roof, ~41 G weights/s — *slower per weight than Q8_0* although it
+reads half the bytes. Both decodes are SIMD-throughput-bound on one core (cpu/wall
+1.00; Q8_0 is ~18 SIMD ops per 16 weights, DERIVED ~11.4 G weights/s at 4 a
+cycle against a measured 10.4; Q4_K adds the nibble split and a scale unpack per
+sub-block, 8.6 measured), and eight cores — four of them efficiency cores — buy
+4.7–4.8x of that, which covers Q8_0's bytes and not Q4_K's. So with fp32
+activations Q4_K buys *capacity*, not decode speed, on this M1: for an 8B model
+~0.2 s of GEMV per token (DERIVED, 8e9 weights / 41e9) against a 12.6 tok/s
+bandwidth roof. The known way past it is integer dot products against
+activations quantized per block — what llama.cpp does — which changes the op
+and would need its own accuracy gate; it is listed in Next rather than done.
 
 **`pool.c`** — the threading layer: workers that run one job at a time, split
 into chunks any thread may claim from an atomic counter. Claimed, not assigned,
@@ -489,8 +506,16 @@ round-trips the format through two independent implementations.
       row-wise reference ops on it — `tc_gemm` at 85.6% of the 8-thread peak,
       forward 2.28 s → 0.55 s, every tap and the embedding memcmp-identical to
       one thread, TSAN clean
-- [ ] Quantized kernels: Q8_0 / Q4_K dot products that consume the blocks
-      directly — the stage's actual point
+- [x] Quantized kernels: Q8_0 / Q4_K linears that read the blocks in place —
+      a reference that is their definition, NEON kernels on the pool gated
+      against it and bit-identical to the fp32 kernel on the decoded weights;
+      GEMM at the fp32 rate, Q8_0 GEMV at 84% of the bandwidth roof, Q4_K GEMV
+      decode-bound at 37%; Q4_K reading checked on real Llama superblocks
+- [ ] Q6_K: the other type in a Q4_K_M file (attn_v, ffn_down, output) has no
+      kernel and is refused by name
+- [ ] Q4_K GEMV past its decode: integer dot products against per-block
+      quantized activations — a different op, with its own accuracy gate
+- [ ] Wire `tc_linear_q` into a forward (a quantized ViT export, or the LM path)
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and
