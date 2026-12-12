@@ -55,7 +55,13 @@ void tc_ref_softmax_rows(float *out, const float *x, int rows, int cols);
  * q, k, v are each [T, n_head * head_dim], heads contiguous within a row,
  * which is the layout a fused qkv projection produces.
  * out is [T, n_head * head_dim]. scale is 1/sqrt(head_dim).
- * scratch must hold at least T floats. */
+ * scratch must hold at least T floats.
+ *
+ * A negative T, n_head or head_dim is refused: the call returns at once and
+ * reads and writes nothing — out and scratch keep every byte they had. There
+ * is no return value to report it, so a caller that can receive a negative
+ * dimension checks it first. A zero dimension is not refused: it has an
+ * answer, and that answer writes nothing to out either. */
 void tc_ref_mha(float *out, const float *q, const float *k, const float *v,
                 int T, int n_head, int head_dim, float *scratch);
 
