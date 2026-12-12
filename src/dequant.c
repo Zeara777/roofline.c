@@ -57,8 +57,28 @@ bool tc_dequant(float *dst, const void *src, size_t n, ggml_type_t t)
         return true;
     }
 
+    case GGML_TYPE_Q8_0: {
+        /* { f16 d; int8 qs[32]; } per 32 weights, w = d * q. The product is
+         * exact in fp32 (11 + 8 significant bits), so this is THE value of
+         * each weight — the one quant.h's reference decodes in place. A block
+         * loop here and an element-indexed read there: two readings of the
+         * layout, which test_quant holds to the same bits. */
+        if (n % 32u != 0) return false;
+        const unsigned char *p = (const unsigned char *)src;
+        for (size_t b = 0; b < n / 32u; b++, p += 34) {
+            uint16_t h;
+            memcpy(&h, p, sizeof h);
+            const float d = tc_f16_to_f32(h);
+            const signed char *qs = (const signed char *)(p + 2);
+            for (size_t j = 0; j < 32u; j++) dst[b * 32u + j] = d * (float)qs[j];
+        }
+        return true;
+    }
+
     default:
-        return false;   /* quantized types arrive in stage 02 */
+        /* Everything else, the other quantized types included, has no
+         * conversion. Refused, never approximated. */
+        return false;
     }
 }
 

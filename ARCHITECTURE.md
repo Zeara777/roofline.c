@@ -162,11 +162,12 @@ mark is reported rather than guessed.
 | Component | State |
 |---|---|
 | `core/arena` | **built**, 54 checks, clean under ASAN+UBSan |
-| `io/gguf` | **built**, 71 checks, verified against a 4.58 GiB model |
+| `io/gguf` | **built**, 74 checks, verified against a 4.58 GiB model; a block type's *rows* must be whole blocks (2026-12-12; it checked only the total) |
 | `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
 | `core/pool` threading | **built**, 135 checks and clean under TSAN; chunks claimed from an atomic counter (4 P + 4 E cores), 2 µs per dispatch MEASURED; NULL means "run inline" |
 | `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 375.3 GFLOP/s on 8 threads = 85.6% of the same-run 8-thread peak; the ViT forward's matmuls run through it |
-| `quant/` dequant | **built** for F32 (zero-copy) and F16; quantized types next |
+| `quant/` dequant | **built** for F32 (zero-copy), F16 and Q8_0 — for a block type it is a gate's other half, not the forward's path |
+| `quant/` reference | **built**: `tc_ref_linear_q` (`src/quant.c`), the definition of a Q8_0 weight times fp32 activations, read from the blocks in place; gated against dequantize + `tc_ref_linear` at 8e-7 of sum\|x·w\| against a measured 8.2e-8 |
 | `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 46.7–47.6 GFLOP/s one thread = 46–47% of the same-run peak, 5.5x the reference; 187.2 GFLOP/s on 8 threads = 42.7% of the same-run 8-thread peak; the ViT forward's attention runs through it |
 | `models/vit` | **built**, 42 checks; fp32 embedding cosine 0.999999919 vs PyTorch; five taps and the embedding bit-identical between one thread and a pool of every CPU |
 | `tc-inspect` | **built** |

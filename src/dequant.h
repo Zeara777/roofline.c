@@ -1,9 +1,13 @@
 /* dequant.h — ggml tensor types to fp32.
  *
  * Weights arrive in whatever type the file stores. The reference kernels take
- * fp32. This is the seam between them, and it is the seam stage 02 grows into:
- * today it handles F32 and F16, and every quantized type lands here next to
- * them with the same signature.
+ * fp32. This is the seam between them: F32, F16, and the block types that have
+ * a kernel in quant.h (Q8_0), with one signature.
+ *
+ * For a block type this is NOT the forward's path — the quantized kernels read
+ * the blocks in place (quant.h). It is the other half of their gate: "convert
+ * here, then run the fp32 reference" is what tc_ref_linear_q must equal, bit
+ * for bit, and a test or tool may still want a small tensor in fp32.
  *
  * Two paths, and the difference matters on an 8 GB machine:
  *
@@ -34,8 +38,8 @@
 float tc_f16_to_f32(uint16_t h);
 
 /* Convert n elements at `src` of ggml type `t` into `dst`. False when the type
- * has no conversion here yet — which is a missing feature, not a file error,
- * so callers report it as such. */
+ * has no conversion here — a missing feature, not a file error, so callers
+ * report it as such — or when n is not a whole number of the type's blocks. */
 bool tc_dequant(float *dst, const void *src, size_t n, ggml_type_t t);
 
 /* Fp32 view of a whole tensor: the mapping itself when it is already F32,

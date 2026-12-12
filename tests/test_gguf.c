@@ -51,7 +51,9 @@ static void bpad(buf_t *b, size_t align)
 #define T1_BYTES   36
 #define DATA_BYTES (T0_BYTES + T1_BYTES)
 
-static buf_t build_good(void)
+/* The Q4_0 tensor's dims are parameters so a corrupt variant can keep its
+ * element count and change only the row length. */
+static buf_t build_file(uint64_t q_d0, uint64_t q_d1)
 {
     buf_t b = { NULL, 0, 0 };
 
@@ -90,7 +92,7 @@ static buf_t build_good(void)
 
     /* tensor 1: q4_0 32 x 2 at data+128 (32-aligned) */
     bstr(&b, "blk.0.attn_q.weight");
-    bu32(&b, 2); bu64(&b, 32); bu64(&b, 2);
+    bu32(&b, 2); bu64(&b, q_d0); bu64(&b, q_d1);
     bu32(&b, GGML_TYPE_Q4_0); bu64(&b, T0_BYTES);
 
     bpad(&b, 32);
@@ -100,6 +102,8 @@ static buf_t build_good(void)
 
     return b;
 }
+
+static buf_t build_good(void) { return build_file(32, 2); }
 
 static char g_path[] = "/tmp/tc_gguf_test_XXXXXX";
 
@@ -259,6 +263,21 @@ int main(void)
     bad.n -= 8;
     CHECK(!try_open(&bad, &g, &a));
     CHECK(strstr(g.err, "overruns") != NULL);
+    free(bad.p);
+
+    /* a block type whose ROWS are not whole blocks: [16, 4] Q4_0 still has 64
+     * elements, two blocks' worth, so a total-only check accepted it — and a
+     * kernel reading row 1 would start half a block in */
+    bad = build_file(16, 4);
+    CHECK(!try_open(&bad, &g, &a));
+    CHECK(strstr(g.err, "rows of 16 elements") != NULL);
+    free(bad.p);
+    bad = build_file(64, 1);                 /* same bytes, one row of 2 blocks */
+    {
+        bool ok1 = try_open(&bad, &g, &a);
+        CHECK(ok1);
+        if (ok1) gguf_close(&g);
+    }
     free(bad.p);
 
     /* an absurd tensor count is rejected before allocating for it */
