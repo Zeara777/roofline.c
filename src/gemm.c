@@ -386,6 +386,12 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
         return false;
     if (done || M == 0 || N == 0) return true;
+    if (wt != GGML_TYPE_Q8_0) {
+        /* Q4_K has a definition but no NEON kernel yet: the definition runs,
+         * on the caller, as tc_gemm's untransposed case does. Correct and
+         * slow beats a guessed decode. */
+        return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
+    }
 
     qlin_job_t j;
     j.y = y; j.x = x; j.bias = bias;

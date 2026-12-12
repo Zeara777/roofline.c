@@ -36,7 +36,8 @@
  * optimized kernel is checked against this, never the other way round.
  *
  * Fail loudly on the unknown. Only the types named in tc_quant_supported()
- * have a definition here; everything else — Q6_K included — is refused with
+ * have a definition here; everything else — Q6_K, the other half of a Q4_K_M
+ * file, included — is refused with
  * `false` and y untouched, never approximated. So is a row length that is not
  * a whole number of blocks: ggml never writes one (a block cannot straddle two
  * rows), and the loader refuses such a file (gguf.c), but the kernel does not
@@ -55,11 +56,41 @@
  * these agree with the loader's type table rather than trusting either.
  *
  *   Q8_0  { f16 d; int8 qs[32]; }                                34 bytes
+ *
+ *   Q4_K  { f16 d; f16 dmin; u8 scales[12]; u8 qs[128]; }       144 bytes
+ *         256 weights in 8 sub-blocks of 32. Sub-block s has a 6-bit scale
+ *         sc and a 6-bit min m, packed into scales[12]:
+ *           s < 4:  sc = scales[s] & 63            m = scales[s+4] & 63
+ *           s >= 4: sc = (scales[s+4] & 15) | (scales[s-4] >> 6) << 4
+ *                   m  = (scales[s+4] >> 4) | (scales[s]   >> 6) << 4
+ *         qs holds the 4-bit q in four 32-byte groups; group g (weights
+ *         64g .. 64g+63) gives sub-block 2g its LOW nibbles and sub-block
+ *         2g+1 its HIGH nibbles, byte i serving weights 64g+i and 64g+32+i.
+ *         w = (d * sc) * q - (dmin * m).
  */
 #define TC_Q8_0_QK      32
 #define TC_Q8_0_BYTES   34
+#define TC_Q4_K_QK     256
+#define TC_Q4_K_BYTES  144
 
-/* True for the block types that have a kernel: Q8_0. */
+/* Sub-block s's 6-bit scale and min from a Q4_K block's scales[12], exactly as
+ * tabulated above. Shared by the reference, dequant.c and the NEON kernel:
+ * the bit-packing is the one place a reading of Q4_K can be subtly wrong, so
+ * there is one copy of it, and test_quant checks it against an ENCODER
+ * written separately from ggml's packing rule, on every code in every slot. */
+static inline void tc_q4_k_scale_min(const unsigned char *scales, unsigned s,
+                                     unsigned *sc, unsigned *m)
+{
+    if (s < 4) {
+        *sc = scales[s] & 63u;
+        *m  = scales[s + 4] & 63u;
+    } else {
+        *sc = (scales[s + 4] & 15u) | ((unsigned)(scales[s - 4] >> 6) << 4);
+        *m  = (unsigned)(scales[s + 4] >> 4) | ((unsigned)(scales[s] >> 6) << 4);
+    }
+}
+
+/* True for the block types that have a kernel: Q8_0 and Q4_K. */
 bool tc_quant_supported(ggml_type_t t);
 
 /* Bytes in one row of K weights of type t. 0 when the type has no kernel, K is

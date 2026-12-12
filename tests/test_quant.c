@@ -42,8 +42,19 @@
 
 static arena_t A;
 
-/* xorshift32, fixed seed: same bits every run. */
-static uint32_t rng_state = 0x2545F491u;
+/* Pools the kernel's single-thread result is compared against, bit for bit:
+ * 1 (a pool with no workers), 2, 3 (odd, so chunks never divide evenly), 4,
+ * and 8, this machine's CPU count. */
+static const int POOL_SIZES[] = { 1, 2, 3, 4, 8 };
+#define N_POOLS (int)(sizeof POOL_SIZES / sizeof POOL_SIZES[0])
+static tc_pool_t *POOLS[N_POOLS];
+
+/* xorshift32, fixed seed: same bits every run. Reseeded at the start of each
+ * measured group (seed_rng), so a group's data — and so the error its
+ * tolerance comment quotes — does not move when another section is added. */
+#define RNG_SEED 0x2545F491u
+static uint32_t rng_state = RNG_SEED;
+static void seed_rng(void) { rng_state = RNG_SEED; }
 static uint32_t urand(void)
 {
     uint32_t x = rng_state;
@@ -91,13 +102,70 @@ static void fill_q8_0(unsigned char *W, int N, int K)
     }
 }
 
+/* ---- Q4_K, written by an ENCODER ----------------------------------------
+ *
+ * ggml's packing rule for the 6-bit scales and mins, transcribed from the
+ * quantizer's side (quantize_row_q4_K_ref) rather than the decoder's: the
+ * kernel's tc_q4_k_scale_min is held to this, so a mistake would have to be
+ * made twice, in two different shapes, to pass. */
+static void pack_q4_k_scales(unsigned char scales[12],
+                             const unsigned sc[8], const unsigned mn[8])
+{
+    memset(scales, 0, 12);
+    for (int j = 0; j < 8; j++) {
+        if (j < 4) {
+            scales[j]     = (unsigned char)sc[j];
+            scales[j + 4] = (unsigned char)mn[j];
+        } else {
+            scales[j + 4]  = (unsigned char)((sc[j] & 0xF) | ((mn[j] & 0xF) << 4));
+            scales[j - 4] |= (unsigned char)((sc[j] >> 4) << 6);
+            scales[j - 0] |= (unsigned char)((mn[j] >> 4) << 6);
+        }
+    }
+}
+
+/* q[256] in weight order; byte i of group g holds q[64g + i] (low nibble) and
+ * q[64g + 32 + i] (high), as the quantizer writes them. */
+static void put_q4_k_block(unsigned char *blk, uint16_t d16, uint16_t m16,
+                           const unsigned sc[8], const unsigned mn[8],
+                           const unsigned char q[256])
+{
+    memcpy(blk, &d16, 2);
+    memcpy(blk + 2, &m16, 2);
+    pack_q4_k_scales(blk + 4, sc, mn);
+    for (int g = 0; g < 4; g++)
+        for (int i = 0; i < 32; i++)
+            blk[16 + 32 * g + i] = (unsigned char)(q[64 * g + i] | (q[64 * g + 32 + i] << 4));
+}
+
+/* N rows of K/256 random Q4_K superblocks: every byte of the scales random,
+ * so every 6-bit code and every high-bit pattern turns up. */
+static void fill_q4_k(unsigned char *W, int N, int K)
+{
+    const size_t nb = (size_t)N * (size_t)(K / 256);
+    for (size_t b = 0; b < nb; b++) {
+        unsigned char *blk = W + b * 144;
+        const uint16_t d16 = rand_scale(), m16 = rand_scale();
+        memcpy(blk, &d16, 2);
+        memcpy(blk + 2, &m16, 2);
+        for (int i = 4; i < 144; i++) blk[i] = (unsigned char)(urand() >> 24);
+    }
+}
+
+static void fill_blocks(unsigned char *W, ggml_type_t wt, int N, int K)
+{
+    if (wt == GGML_TYPE_Q8_0) fill_q8_0(W, N, K);
+    if (wt == GGML_TYPE_Q4_K) fill_q4_k(W, N, K);
+}
+
 /* ---- the measurement, then the gate ----------------------------------- */
 
 /* MEASURED on arm64 (Apple clang 21, -O2): worst |d| / sum|x*w| = 8.2e-8 over
- * the random shapes below (2318 of 2958 elements differ in their bits; worst
- * |d| 0.023 on sums of order 1e5) and 3.5e-8 over the scale edges; 0 under
- * ASAN at -O1, where nothing differs. The tolerance is ~10x. A wrong block,
- * scale or row is an error of order 1 on this scale, not of 1e-7. */
+ * the random Q8_0 shapes below (2318 of 2958 elements differ in their bits;
+ * worst |d| 0.023 on sums of order 1e5), 2.9e-8 over its scale edges; Q4_K
+ * 7.7e-8 and 2.7e-8; on real Q4_K blocks 3.3e-8 and 4.9e-8. 0 under ASAN at
+ * -O1, where nothing differs. The tolerance is ~10x. A wrong block, scale,
+ * nibble or row is an error of order 1 on this scale, not of 1e-7. */
 #define TOL_SUM_REL 8e-7
 
 typedef struct {
@@ -153,10 +221,10 @@ static void report(const char *what, const tally_t *t, double tol)
 
 /* The gate itself: reference vs tc_dequant + tc_ref_linear, with and without
  * a bias. W is placed at an odd address on purpose. */
-static void gate_q8_0(tally_t *t, int M, int N, int K, bool with_bias)
+static void gate_ref(tally_t *t, ggml_type_t wt, int M, int N, int K, bool with_bias)
 {
     const size_t mark = arena_mark(&A);
-    const size_t wbytes = (size_t)N * tc_quant_row_bytes(GGML_TYPE_Q8_0, K);
+    const size_t wbytes = (size_t)N * tc_quant_row_bytes(wt, K);
     unsigned char *wbuf = (unsigned char *)arena_alloc_or_die(&A, wbytes + 1, 64);
     unsigned char *W = wbuf + 1;                       /* misaligned */
     float *x  = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)K * 4 + 4, 64);
@@ -164,12 +232,12 @@ static void gate_q8_0(tally_t *t, int M, int N, int K, bool with_bias)
     float *b  = (float *)arena_alloc_or_die(&A, (size_t)N * 4 + 4, 64);
     float *yr = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)N * 4 + 4, 64);
     float *yd = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)N * 4 + 4, 64);
-    fill_q8_0(W, N, K);
+    fill_blocks(W, wt, N, K);
     fill(x, (size_t)M * (size_t)K);
     fill(b, (size_t)N);
 
-    CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q8_0, with_bias ? b : NULL, M, N, K));
-    CHECK(tc_dequant(wf, W, (size_t)N * (size_t)K, GGML_TYPE_Q8_0));
+    CHECK(tc_ref_linear_q(yr, x, W, wt, with_bias ? b : NULL, M, N, K));
+    CHECK(tc_dequant(wf, W, (size_t)N * (size_t)K, wt));
     tc_ref_linear(yd, x, wf, with_bias ? b : NULL, M, N, K);
     tally(t, yr, yd, x, wf, with_bias ? b : NULL, M, N, K);
     arena_release(&A, mark);
@@ -188,6 +256,15 @@ static void section_layout(void)
     CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q8_0, 33), 0);
     CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q8_0, -32), 0);
     CHECK(tc_quant_supported(GGML_TYPE_Q8_0));
+
+    CHECK_EQ_U(TC_Q4_K_QK, ggml_blck_size(GGML_TYPE_Q4_K));
+    CHECK_EQ_U(TC_Q4_K_BYTES, ggml_type_size(GGML_TYPE_Q4_K));
+    CHECK_EQ_U(TC_Q4_K_BYTES, 2 + 2 + 12 + 128);
+    CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q4_K, 256), 144);
+    CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q4_K, 4096), 16 * 144);
+    CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q4_K, 32), 0);     /* a Q8_0 row, */
+    CHECK_EQ_U(tc_quant_row_bytes(GGML_TYPE_Q4_K, 128), 0);    /* not a Q4_K one */
+    CHECK(tc_quant_supported(GGML_TYPE_Q4_K));
 }
 
 /* Known values, through the dot product: with x the K x K identity, row m of y
@@ -335,7 +412,7 @@ static void section_unsupported(void)
     static const int types[] = {
         GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
         GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, GGML_TYPE_Q2_K,
-        GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+        GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
         GGML_TYPE_Q8_K, GGML_TYPE_BF16, 16 /* IQ2_XXS */, 63, 9999,
     };
     unsigned char W[1024];
@@ -360,6 +437,284 @@ static void section_unsupported(void)
            refused);
 }
 
+/* ==== Q4_K: the definition =============================================== */
+
+/* The 6-bit unpacking against the encoder, on every code in every slot: 64
+ * blocks, block b giving sub-block s the scale (b + 5s) % 64 and the min
+ * (3b + 7s + 1) % 64, so each of the 64 codes lands in each of the 8 slots,
+ * for both fields, with their high bits in every combination the packing
+ * produces. */
+static void section_q4_k_scales(void)
+{
+    int bad = 0;
+    for (unsigned b = 0; b < 64; b++) {
+        unsigned sc[8], mn[8];
+        for (unsigned s = 0; s < 8; s++) {
+            sc[s] = (b + 5 * s) % 64;
+            mn[s] = (3 * b + 7 * s + 1) % 64;
+        }
+        unsigned char packed[12];
+        pack_q4_k_scales(packed, sc, mn);
+        for (unsigned s = 0; s < 8; s++) {
+            unsigned gs, gm;
+            tc_q4_k_scale_min(packed, s, &gs, &gm);
+            if (gs != sc[s] || gm != mn[s]) bad++;
+        }
+    }
+    CHECK(bad == 0);
+    printf("   Q4_K 6-bit scales and mins          64 codes x 8 slots x 2 fields "
+           "unpacked = encoded\n");
+}
+
+/* Known values through the dot product (x = identity), as for Q8_0: 4 rows of
+ * two superblocks, d = 1 and dmin = 0.5 exactly (0x3C00, 0x3800), every scale
+ * and min code once, and q = (7j + block) % 16 so every nibble value appears
+ * in both halves of every byte. The expected weight is computed here. */
+static void section_q4_k_known_values(void)
+{
+    enum { N = 4, K = 512 };
+    unsigned char W[N * 2 * 144];
+    unsigned char q[8][256];
+    unsigned scs[8][8], mns[8][8];
+    for (unsigned blk = 0; blk < 8; blk++) {
+        for (unsigned s = 0; s < 8; s++) {
+            scs[blk][s] = blk * 8 + s;                  /* 0 .. 63, once each */
+            mns[blk][s] = (blk * 8 + s) * 5 % 64;       /* 5 is a unit mod 64 */
+        }
+        for (unsigned j = 0; j < 256; j++) q[blk][j] = (unsigned char)((7 * j + blk) % 16);
+        put_q4_k_block(W + blk * 144, 0x3C00, 0x3800, scs[blk], mns[blk], q[blk]);
+    }
+    const size_t mark = arena_mark(&A);
+    float *eye = (float *)arena_alloc_or_die(&A, (size_t)K * K * 4, 64);
+    float *y   = (float *)arena_alloc_or_die(&A, (size_t)K * N * 4, 64);
+    float *wf  = (float *)arena_alloc_or_die(&A, (size_t)N * K * 4, 64);
+    memset(eye, 0, (size_t)K * K * 4);
+    for (int k = 0; k < K; k++) eye[(size_t)k * K + (size_t)k] = 1.0f;
+    CHECK(tc_ref_linear_q(y, eye, W, GGML_TYPE_Q4_K, NULL, K, N, K));
+    CHECK(tc_dequant(wf, W, (size_t)N * K, GGML_TYPE_Q4_K));
+    int bad_ref = 0, bad_deq = 0;
+    for (unsigned n = 0; n < N; n++)
+        for (unsigned k = 0; k < K; k++) {
+            const unsigned blk = n * 2 + k / 256, j = k % 256;
+            const unsigned s = (j / 64) * 2 + (j % 64 >= 32 ? 1 : 0);
+            const float want = 1.0f * (float)scs[blk][s] * (float)q[blk][j]
+                             - 0.5f * (float)mns[blk][s];
+            if (y[(size_t)k * N + n] != want) bad_ref++;
+            if (wf[(size_t)n * K + k] != want) bad_deq++;
+        }
+    CHECK(bad_ref == 0);
+    CHECK(bad_deq == 0);
+    arena_release(&A, mark);
+    printf("   Q4_K known values, x = identity       %d weights decoded exactly "
+           "(every code, every nibble)\n", N * K);
+}
+
+/* Scale edges for Q4_K: d and dmin each through +-0, the largest f16,
+ * subnormals, Inf and NaN, with the largest codes (sc = m = 63, q = 15), and
+ * the value checked against IEEE as well as between the two paths. */
+static void section_q4_k_edges(tally_t *t)
+{
+    static const struct { uint16_t d, dmin; } cases[] = {
+        { 0x0000, 0x0000 }, { 0x8000, 0x8000 }, { 0x7BFF, 0x7BFF },
+        { 0x7BFF, 0x0000 }, { 0x0000, 0x7BFF }, { 0xFBFF, 0x7BFF },
+        { 0x0001, 0x0001 }, { 0x03FF, 0x0400 }, { 0x7C00, 0x0000 },
+        { 0x0000, 0x7C00 }, { 0x7E00, 0x3C00 }, { 0x3C00, 0x7E00 },
+    };
+    static const unsigned sc[8] = { 63, 0, 1, 62, 31, 32, 15, 48 };
+    static const unsigned mn[8] = { 0, 63, 62, 1, 32, 31, 48, 63 };
+    unsigned char q[256];
+    for (int j = 0; j < 256; j++) q[j] = (unsigned char)(j % 16);
+    enum { M = 3, N = 2, K = 512 };
+    int value_bad = 0;
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        unsigned char W[N * 2 * 144];
+        for (int b = 0; b < N * 2; b++)
+            put_q4_k_block(W + b * 144, cases[c].d, cases[c].dmin, sc, mn, q);
+        float x[M * K], wf[N * K], yr[M * N], yd[M * N];
+        fill(x, M * K);
+        CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q4_K, NULL, M, N, K));
+        CHECK(tc_dequant(wf, W, (size_t)N * K, GGML_TYPE_Q4_K));
+        tc_ref_linear(yd, x, wf, NULL, M, N, K);
+        tally(t, yr, yd, x, wf, NULL, M, N, K);
+
+        const float d = tc_f16_to_f32(cases[c].d), dm = tc_f16_to_f32(cases[c].dmin);
+        for (int k = 0; k < 256; k++) {
+            const int s = (k / 64) * 2 + (k % 64 >= 32 ? 1 : 0);
+            const float want = d * (float)sc[s] * (float)q[k] - dm * (float)mn[s];
+            const float got = wf[k];
+            if (!(isnan(want) ? isnan(got) : memcmp(&got, &want, 4) == 0)) value_bad++;
+        }
+    }
+    CHECK(value_bad == 0);
+    /* the largest weight: 65504 * 63 * 15 - 0, still finite and exact */
+    {
+        unsigned char W[144];
+        const unsigned s63[8] = { 63, 63, 63, 63, 63, 63, 63, 63 }, z[8] = { 0 };
+        unsigned char q15[256];
+        memset(q15, 15, sizeof q15);
+        put_q4_k_block(W, 0x7BFF, 0x0000, s63, z, q15);
+        float wf[256];
+        CHECK(tc_dequant(wf, W, 256, GGML_TYPE_Q4_K));
+        CHECK(wf[0] == 65504.0f * 63.0f * 15.0f && wf[255] == wf[0]);
+    }
+}
+
+static void section_q4_k_shapes(void)
+{
+    unsigned char W[4 * 2 * 144];
+    fill_q4_k(W, 4, 512);
+    float x[4 * 512], b[4], y[64];
+    fill(x, 4 * 512);
+    fill(b, 4);
+    /* whole Q8_0 blocks are not whole Q4_K superblocks: refused */
+    static const int bad_k[] = { 32, 128, 255, 288, 300, 511 };
+    for (size_t i = 0; i < sizeof bad_k / sizeof bad_k[0]; i++) {
+        for (int e = 0; e < 64; e++) y[e] = -7.0f;
+        CHECK(!tc_ref_linear_q(y, x, W, GGML_TYPE_Q4_K, NULL, 2, 2, bad_k[i]));
+        CHECK(!tc_linear_q(y, x, W, GGML_TYPE_Q4_K, NULL, 2, 2, bad_k[i], NULL, NULL));
+        for (int e = 0; e < 64; e++) CHECK(y[e] == -7.0f);
+    }
+    CHECK(!tc_ref_linear_q(y, x, W, GGML_TYPE_Q4_K, NULL, -1, 2, 256));
+    CHECK(tc_ref_linear_q(y, x, W, GGML_TYPE_Q4_K, b, 0, 4, 256));
+    CHECK(tc_ref_linear_q(y, x, W, GGML_TYPE_Q4_K, b, 3, 4, 0));
+    for (int m = 0; m < 3; m++)
+        for (int n = 0; n < 4; n++) CHECK(y[m * 4 + n] == b[n]);
+    float wf[512];
+    CHECK(!tc_dequant(wf, W, 288, GGML_TYPE_Q4_K));
+}
+
+/* Until a NEON kernel exists for Q4_K, tc_linear_q runs the definition: the
+ * same bits, pool or no pool. */
+static void section_q4_k_delegates(void)
+{
+    enum { M = 5, N = 6, K = 512 };
+    unsigned char W[N * 2 * 144];
+    fill_q4_k(W, N, K);
+    float x[M * K], b[N], yr[M * N], yk[M * N], sc[4 * K * 8];
+    fill(x, M * K);
+    fill(b, N);
+    CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q4_K, b, M, N, K));
+    CHECK(tc_linear_q(yk, x, W, GGML_TYPE_Q4_K, b, M, N, K, sc, NULL));
+    CHECK(memcmp(yr, yk, sizeof yr) == 0);
+    CHECK(tc_linear_q(yk, x, W, GGML_TYPE_Q4_K, b, M, N, K, sc, POOLS[N_POOLS - 1]));
+    CHECK(memcmp(yr, yk, sizeof yr) == 0);
+}
+
+/* ---- real data: Q4_K tensors from a real GGUF ------------------------------
+ *
+ * Opt-in, because the file is gigabytes and not in the repository:
+ *   TC_REAL_GGUF=/path/to/llama-Q4_K_M.gguf ./build/test_quant
+ * It is read-only and mapped; only the tensors named are touched. What it
+ * shows that synthetic blocks cannot: the decoder on blocks a real quantizer
+ * wrote, whose scale codes have the structure that quantizer gives them —
+ * ggml stores d = max(sub-block scale) / 63, so without an importance matrix
+ * the largest of a superblock's eight 6-bit scale codes is 63. A misread of
+ * the packing breaks that statistic outright. */
+static void real_tensor(const gguf_t *g, const char *name, int rows)
+{
+    const gguf_tensor_t *t = gguf_tensor(g, name);
+    CHECK(t != NULL);
+    if (t == NULL) return;
+    CHECK(t->type == GGML_TYPE_Q4_K);
+    if (t->type != GGML_TYPE_Q4_K) return;
+    const int K = (int)t->dims[0];
+    const int N = rows < (int)t->dims[1] ? rows : (int)t->dims[1];
+    const size_t rb = tc_quant_row_bytes(GGML_TYPE_Q4_K, K);
+    CHECK(rb != 0);
+    const size_t mark = arena_mark(&A);
+    const size_t nw = (size_t)N * (size_t)K;
+    float *wf = (float *)arena_alloc_or_die(&A, nw * 4, 64);
+    CHECK(tc_dequant(wf, t->data, nw, GGML_TYPE_Q4_K));
+
+    /* the weights: finite, and their spread */
+    size_t nonfinite = 0;
+    double sum = 0.0, sum2 = 0.0, amax = 0.0;
+    for (size_t i = 0; i < nw; i++) {
+        if (!isfinite(wf[i])) { nonfinite++; continue; }
+        sum += (double)wf[i];
+        sum2 += (double)wf[i] * (double)wf[i];
+        if (fabs((double)wf[i]) > amax) amax = fabs((double)wf[i]);
+    }
+    CHECK(nonfinite == 0);
+    const double mean = sum / (double)nw, sd = sqrt(sum2 / (double)nw - mean * mean);
+
+    /* the quantizer's fingerprint on the scale codes */
+    const size_t nsb = nw / 256;
+    size_t top_sc = 0, top_m = 0, zero_m = 0;
+    const unsigned char *p = (const unsigned char *)t->data;
+    for (size_t b = 0; b < nsb; b++, p += 144) {
+        unsigned msc = 0, mm = 0;
+        for (unsigned s = 0; s < 8; s++) {
+            unsigned sc, m;
+            tc_q4_k_scale_min(p + 4, s, &sc, &m);
+            if (sc > msc) msc = sc;
+            if (m > mm) mm = m;
+        }
+        top_sc += msc == 63;
+        top_m += mm == 63;
+        zero_m += mm == 0;
+    }
+
+    /* the reference on those blocks, against dequantize + tc_ref_linear */
+    enum { M = 2 };
+    float *x  = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)K * 4, 64);
+    float *yr = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)N * 4, 64);
+    float *yd = (float *)arena_alloc_or_die(&A, (size_t)M * (size_t)N * 4, 64);
+    fill(x, (size_t)M * (size_t)K);
+    CHECK(tc_ref_linear_q(yr, x, t->data, GGML_TYPE_Q4_K, NULL, M, N, K));
+    tc_ref_linear(yd, x, wf, NULL, M, N, K);
+    tally_t tr = { 0, 0, 0, 0.0, 0.0, 0 };
+    tally(&tr, yr, yd, x, wf, NULL, M, N, K);
+    CHECK(tr.worst_rel <= TOL_SUM_REL && tr.nonfinite_bad == 0);
+
+    printf("   real %-22s [%d of %llu rows x %d]: mean %+.2e sd %.4f max|w| %.3f\n"
+           "        %zu superblocks: max scale code 63 in %zu (%.1f%%), "
+           "max min code 63 in %zu, all mins 0 in %zu\n"
+           "        ref vs dequant+ref_linear: |d|/sum|xw| %.2g  [tol %.0g]\n",
+           name, N, (unsigned long long)t->dims[1], K, mean, sd, amax,
+           nsb, top_sc, 100.0 * (double)top_sc / (double)nsb, top_m, zero_m,
+           tr.worst_rel, TOL_SUM_REL);
+    /* MEASURED on Llama-3.1-8B-Instruct Q4_K_M (the Ollama blob): 100% for
+     * both fields in both tensors. A wrong unpacking of the high bits would
+     * put the top code at 63 in ~12% of superblocks (1 - (63/64)^8 for codes
+     * that look random); 99% separates the two with room for a file whose
+     * quantizer used an importance matrix on a few blocks. */
+    CHECK(top_sc * 100 >= nsb * 99);
+    CHECK(top_m * 100 >= nsb * 99);
+    arena_release(&A, mark);
+}
+
+static void section_real_file(void)
+{
+    const char *path = getenv("TC_REAL_GGUF");
+    if (path == NULL || *path == '\0') {
+        printf("   real-file check SKIPPED: set TC_REAL_GGUF to a Q4_K_M GGUF to run it\n");
+        return;
+    }
+    gguf_t g;
+    const size_t mark = arena_mark(&A);
+    const bool opened = gguf_open(&g, path, &A);
+    CHECK(opened);                                   /* asked for, so required */
+    if (!opened) {
+        fprintf(stderr, "  TC_REAL_GGUF: %s\n", g.err);
+        arena_release(&A, mark);
+        return;
+    }
+    real_tensor(&g, "blk.0.attn_k.weight", 1024);
+    real_tensor(&g, "blk.0.attn_q.weight", 512);
+    /* the other type in the file has no kernel, and says so */
+    const gguf_tensor_t *v = gguf_tensor(&g, "blk.0.attn_v.weight");
+    if (v != NULL && v->type == GGML_TYPE_Q6_K) {
+        float x[256 * 2], y[4] = { -7.0f, -7.0f, -7.0f, -7.0f };
+        fill(x, 512);
+        CHECK(!tc_ref_linear_q(y, x, v->data, v->type, NULL, 1, 4, (int)v->dims[0]));
+        CHECK(y[0] == -7.0f && y[3] == -7.0f);
+        printf("   real %-22s Q6_K: refused, y untouched\n", "blk.0.attn_v.weight");
+    }
+    gguf_close(&g);
+    arena_release(&A, mark);
+}
+
 /* ==== the optimized kernel: tc_linear_q (gemm.h) ==========================
  *
  * Three gates, in order of importance:
@@ -377,15 +732,12 @@ static void section_unsupported(void)
  *   on pools of 1, 2, 3, 4 and 8 — memcmp against no pool, outputs poisoned
  *   first, and a canary past each pool's scratch. */
 
-static const int POOL_SIZES[] = { 1, 2, 3, 4, 8 };
-#define N_POOLS (int)(sizeof POOL_SIZES / sizeof POOL_SIZES[0])
-static tc_pool_t *POOLS[N_POOLS];
 
 /* MEASURED on arm64: worst |d| / sum|x*w| of tc_linear_q against the
- * reference = 5.7e-7 over the shapes below (worst |d| 0.195, K = 4096) and
- * 6.1e-8 over the scale edges, the same at -O2 and under ASAN at -O1 — the
- * kernel's order is fixed by intrinsics, and the reference's fusion choice is
- * small beside the lane split. The tolerance is ~10x. */
+ * reference = 4.8e-7 over the Q8_0 shapes below (worst |d| 0.18, K = 4096)
+ * and 1.1e-7 over the scale edges, the same at -O2 and under ASAN at -O1 —
+ * the kernel's order is fixed by intrinsics, and the reference's fusion
+ * choice is small beside the lane split. The tolerance is ~10x. */
 #define TOL_KERNEL 6e-6
 
 typedef struct { size_t structural_bad, pool_bad, canary_bad, runs; } kstats_t;
@@ -404,11 +756,6 @@ static bool canary_ok(const float *s, size_t floats)
     for (size_t i = floats; i < floats + CANARY; i++)
         if (s[i] != CANARY_VAL) return false;
     return true;
-}
-
-static void fill_blocks(unsigned char *W, ggml_type_t wt, int N, int K)
-{
-    if (wt == GGML_TYPE_Q8_0) fill_q8_0(W, N, K);
 }
 
 static void gate_kernel(tally_t *t, kstats_t *ks, ggml_type_t wt,
@@ -573,6 +920,7 @@ int main(void)
     /* ---- the reference against dequantize + tc_ref_linear ----
      * M tails 1..5, N tails, K of one block up to 4096 (a Llama row), and a
      * ViT-sized slice, with and without a bias. */
+    seed_rng();
     tally_t tq = { 0, 0, 0, 0.0, 0.0, 0 };
     static const struct { int M, N, K; } shapes[] = {
         { 1, 1, 32 },   { 1, 7, 64 },    { 2, 3, 96 },    { 3, 5, 160 },
@@ -580,11 +928,12 @@ int main(void)
         { 7, 33, 128 }, { 17, 64, 1024 },
     };
     for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
-        gate_q8_0(&tq, shapes[i].M, shapes[i].N, shapes[i].K, false);
-        gate_q8_0(&tq, shapes[i].M, shapes[i].N, shapes[i].K, true);
+        gate_ref(&tq, GGML_TYPE_Q8_0, shapes[i].M, shapes[i].N, shapes[i].K, false);
+        gate_ref(&tq, GGML_TYPE_Q8_0, shapes[i].M, shapes[i].N, shapes[i].K, true);
     }
     report("Q8_0 ref vs dequant+ref_linear", &tq, TOL_SUM_REL);
 
+    seed_rng();
     tally_t te = { 0, 0, 0, 0.0, 0.0, 0 };
     section_scale_edges(&te);
     report("Q8_0 scale edges", &te, TOL_SUM_REL);
@@ -592,17 +941,42 @@ int main(void)
     section_shapes();
     section_unsupported();
 
+    /* ---- Q4_K, the definition ---- */
+    section_q4_k_scales();
+    section_q4_k_known_values();
+    seed_rng();
+    tally_t t4 = { 0, 0, 0, 0.0, 0.0, 0 };
+    static const struct { int M, N, K; } shapes4[] = {
+        { 1, 1, 256 },  { 1, 7, 512 },   { 2, 3, 768 },   { 3, 5, 256 },
+        { 4, 4, 256 },  { 5, 9, 1024 },  { 1, 64, 4096 }, { 2, 3, 4096 },
+        { 7, 33, 256 }, { 17, 64, 1024 },
+    };
+    for (size_t i = 0; i < sizeof shapes4 / sizeof shapes4[0]; i++) {
+        gate_ref(&t4, GGML_TYPE_Q4_K, shapes4[i].M, shapes4[i].N, shapes4[i].K, false);
+        gate_ref(&t4, GGML_TYPE_Q4_K, shapes4[i].M, shapes4[i].N, shapes4[i].K, true);
+    }
+    report("Q4_K ref vs dequant+ref_linear", &t4, TOL_SUM_REL);
+    seed_rng();
+    tally_t t4e = { 0, 0, 0, 0.0, 0.0, 0 };
+    section_q4_k_edges(&t4e);
+    report("Q4_K scale edges", &t4e, TOL_SUM_REL);
+    section_q4_k_shapes();
+    section_real_file();
+
     /* ---- the optimized kernel ---- */
     for (int i = 0; i < N_POOLS; i++) {
         POOLS[i] = tc_pool_create(POOL_SIZES[i]);
         CHECK(POOLS[i] != NULL);
         if (POOLS[i] == NULL) return 1;
     }
+    seed_rng();
     section_kernel(GGML_TYPE_Q8_0, "Q8_0");
+    seed_rng();
     tally_t tk = { 0, 0, 0, 0.0, 0.0, 0 };
     section_kernel_edges(&tk);
     report("Q8_0 kernel, scale edges", &tk, TOL_KERNEL);
     section_kernel_contract();
+    section_q4_k_delegates();
     for (int i = 0; i < N_POOLS; i++) tc_pool_destroy(POOLS[i]);
 
     arena_destroy(&A);
