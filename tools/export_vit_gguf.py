@@ -365,4 +365,8 @@ def main():
     export(args, spec)
 
 
-main()
+# Guarded so that an import (a test, a linter, a quick look in a REPL) only
+# defines the functions. Without it, importing this file started a real export
+# and a checkpoint download.
+if __name__ == "__main__":
+    main()
