@@ -21,7 +21,9 @@
 #define TC_GEMM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
+#include "gguf.h"
 #include "pool.h"
 
 /* C[M,N] = A[M,K] * B, where B is [K,N], or [N,K] when b_transposed.
@@ -38,5 +40,40 @@ void tc_gemm(float *C, const float *A, const float *B,
  * pass. */
 void tc_linear(float *y, const float *x, const float *W, const float *bias,
                int M, int N, int K, tc_pool_t *pool);
+
+/* ---- the same linear, with W left in its ggml blocks -------------------
+ *
+ * y[M,N] = x[M,K] * W^T + b, W stored as N rows of tc_quant_row_bytes(wt, K)
+ * bytes — the mapping itself. The DEFINITION is tc_ref_linear_q (quant.h);
+ * this is gated against it, and refuses exactly what it refuses (false, y
+ * untouched): a type without a kernel, a negative dimension, K that is not
+ * whole blocks — and, here only, a NULL scratch the shape needs.
+ *
+ * No tensor is ever converted. Each chunk decodes what it is about to use and
+ * nothing more, so the weights stay at their stored size in memory, which is
+ * the point of storing them quantized (ARCHITECTURE.md §4):
+ *
+ *   M >= 4 (prefill, the ViT's 257 rows): a 4-row panel of W is decoded into
+ *   the thread's scratch — 4*K floats, ~16 KiB at K = 1024, L1-resident — and
+ *   swept against every row of x by the fp32 GEMM's own 4x4 tile. Decoding is
+ *   then 1/M of the work.
+ *
+ *   M < 4 (an LM's decode, the GEMV): no panel. Each weight is decoded in
+ *   registers and consumed by the FMA that needs it, straight off the blocks,
+ *   because here every weight is used once and the job is to stream W.
+ *
+ * Every weight of these formats is exact in fp32 (quant.h), and both paths add
+ * the products in the fp32 GEMM's own order — so the result is the same bits
+ * as tc_linear on the dequantized matrix, a structural property test_quant
+ * also gates. Chunks are 4-column panels of y, as in tc_linear, so the bits do
+ * not depend on the pool either.
+ *
+ * scratch: tc_linear_q_scratch_floats(M, K, tc_pool_size(pool)) floats, or
+ * NULL when that is 0 (M < 4). */
+size_t tc_linear_q_scratch_floats(int M, int K, int n_threads);
+
+bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
+                 const float *bias, int M, int N, int K,
+                 float *scratch, tc_pool_t *pool);
 
 #endif /* TC_GEMM_H */
