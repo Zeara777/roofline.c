@@ -107,4 +107,7 @@ def main():
     print(f"wrote {OUT}  ({n/1024:.1f} KiB)")
 
 
-main()
+# Guarded so that an import only defines the functions. Without it, importing
+# this file rewrote tests/fixtures/ops.gguf.
+if __name__ == "__main__":
+    main()

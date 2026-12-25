@@ -75,4 +75,7 @@ def main():
     print(f"/* letters: {ltot} codepoints, numbers: {ntot} */")
 
 
-main()
+# Guarded so that an import only defines the functions. Without it, importing
+# this file printed the whole table to stdout.
+if __name__ == "__main__":
+    main()
