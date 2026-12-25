@@ -79,6 +79,8 @@ LIB_OBJ  := $(LIB_SRC:%.c=$(BUILD)/%.o)
 TOOL_SRC := tools/tc_inspect.c tools/tc_bandwidth.c tools/tc_encode.c tools/tc_flops.c
 TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode \
             $(BUILD)/tc-flops
+TOOL_SRC += tools/tc_generate.c
+TOOLS    += $(BUILD)/tc-generate
 
 # pthreads live in libc on both targets (libSystem; glibc >= 2.34), so this is a
 # flag rather than a dependency. Darwin's clang warns that -pthread is unused.
@@ -108,6 +110,10 @@ $(BUILD)/tc-inspect: $(BUILD)/tools/tc_inspect.o $(LIB_OBJ)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(BUILD)/tc-encode: $(BUILD)/tools/tc_encode.o $(LIB_OBJ)
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(BUILD)/tc-generate: $(BUILD)/tools/tc_generate.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 

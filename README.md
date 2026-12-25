@@ -17,7 +17,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 
 ```
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
-    is in progress: the BPE tokenizer and the fp32 forward are built
+    is in progress: the BPE tokenizer, the fp32 forward and the KV cache are
+    built
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
@@ -556,6 +557,15 @@ measured 1.3e-5 on the stage-02 kernels and 1.7e-5 on the scalar reference, on
 logits up to 19. The result is memcmp-identical on pools of 1, 2, 3 and 8
 threads, and a Q8_0 copy gives the bits of its own decoded weights.
 
+A prompt goes in many tokens at once (**prefill**) and generation feeds one token
+per call (**decode**). Both are the same function; keys and values of every
+position so far stay in a fixed-size fp32 cache that the caller owns, and
+lowering `n_past` rewinds it. On the scalar reference kernels, a sequence cut
+into calls in any way gives the bits of the whole sequence, which is how the
+cache is gated. On the stage-02 kernels it does not, because the GEMM reduces a
+row differently in a 4-row tile than alone; there the cut moves a logit by at
+most 1.5e-5, against the same 1e-4 bound.
+
 What that does not show: the reference's block wiring was written for this
 repository, so a shared misreading of the format would pass. Three things were
 checked on a real Llama-3.1-8B file instead, without running it (`TC_REAL_GGUF`):
@@ -563,6 +573,16 @@ all its keys and all 292 tensors are the ones the loader expects, the size of it
 q rows follows the adjacent-pair rotary layout, and its `rope_freqs` table is the
 published Llama 3.1 rule applied as a divisor. That file does not load yet: part
 of it is Q6_K, which has no kernel here. **No real model has been run.**
+
+**`tc-generate`** — a prompt in, text out. Text goes to stdout; the prefill and
+decode rates, the context used, KV-cache bytes per token and peak resident memory
+go to stderr. The prompt is used as given: applying a chat template is the
+caller's job. If the file does not say whether a BOS token belongs in front, the
+tool asks for `--bos` or `--no-bos` instead of guessing.
+
+```sh
+./build/tc-generate model.gguf "The reef is" --bos --tokens=64
+```
 
 ## Next
 
@@ -613,6 +633,7 @@ of it is Q6_K, which has no kernel here. **No real model has been run.**
 - [x] BPE tokenizer for the Llama-3 family, gated at equality
 - [x] The causal-LM forward: RMSNorm, RoPE, grouped-query attention, SwiGLU,
       logits within 1e-4 of a float64 torch reference on two tiny models
+- [x] A static KV cache, prefill and decode split and timed apart
 - [ ] **Gate still open:** the same logits from an independent engine
 
 ## Licence and attribution

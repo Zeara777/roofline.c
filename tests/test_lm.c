@@ -191,6 +191,84 @@ static void section_model(const char *prefix, const char *path, const double tol
     tc_lm_free(&m);
 }
 
+/* ---- the cache: a sequence cut into calls against the same sequence at once.
+ *
+ * On the reference kernels the two are the same bits, because every op's order
+ * depends only on its own row; that pins the cache's indexing with no tolerance
+ * to hide in. The stage-02 GEMM reduces a row differently in a 4-row tile than
+ * alone (gemm.h), so there the cut moves the result at rounding level, and the
+ * gate is a tolerance, plus the same bound against torch as the whole run. */
+static bool run_cut(const tc_lm_t *m, tc_lm_cache_t *c, const int32_t *ids, int n,
+                    const int *cut, float *logits, tc_pool_t *pool)
+{
+    c->n_past = 0;
+    for (int i = 0, k = 0; i < n; i += cut[k++]) {
+        const int step = cut[k];
+        if (tc_lm_forward(m, c, ids + i, step, logits + (size_t)i * (size_t)m->n_vocab, step,
+                          &S, pool, NULL, NULL) != TC_LM_OK || c->n_past != i + step) return false;
+    }
+    return true;
+}
+
+static void section_cache(void)
+{
+    tc_lm_t m;
+    if (!tc_lm_load(&m, FX_LM, &A)) { CHECK(false); return; }
+    int n;
+    const int32_t *ids = tokens("lm", &n);
+    const size_t V = (size_t)m.n_vocab, nl = (size_t)n * V;
+    float *whole = floats(nl), *got = floats(nl), *one = floats(nl);
+    tc_lm_cache_t c;
+    CHECK(tc_lm_cache_init(&c, &m, n, &A));
+    int ones[49], cuts[4][49] = { { 48, 1 }, { 1, 48 }, { 7, 1, 1, 13, 4, 3, 2, 18 }, { 16, 16, 16, 1 } };
+    CHECK_EQ_U(n, 49);
+    for (int i = 0; i < n; i++) ones[i] = 1;
+
+    m.reference = true;
+    CHECK(run_all(&m, ids, n, whole, NULL, NULL, NULL));
+    CHECK(run_cut(&m, &c, ids, n, ones, got, NULL));
+    CHECK(memcmp(whole, got, nl * sizeof(float)) == 0);
+    for (int i = 0; i < 4; i++) {
+        memset(got, 0, nl * sizeof(float));
+        CHECK(run_cut(&m, &c, ids, n, cuts[i], got, NULL));
+        CHECK(memcmp(whole, got, nl * sizeof(float)) == 0);
+    }
+    /* Rewind: feed other tokens after position 20, come back, and continue. */
+    c.n_past = 20;
+    CHECK(tc_lm_forward(&m, &c, ids, 10, got, 1, &S, NULL, NULL, NULL) == TC_LM_OK);
+    CHECK(memcmp(got, whole + 29 * V, V * sizeof(float)) != 0);
+    c.n_past = 20;
+    CHECK(tc_lm_forward(&m, &c, ids + 20, n - 20, got, n - 20, &S, NULL, NULL, NULL) == TC_LM_OK);
+    CHECK(memcmp(got, whole + 20 * V, (size_t)(n - 20) * V * sizeof(float)) == 0);
+    /* Full: refused, and what is there still stands. */
+    CHECK(tc_lm_forward(&m, &c, ids, 1, got, 1, &S, NULL, NULL, NULL) == TC_LM_CONTEXT_FULL);
+    CHECK_EQ_U(c.n_past, n);
+    /* Prefill: the last position's logits, whatever the batch. */
+    static const int BATCH[] = { 1, 5, 16, 49, 1000 };
+    for (size_t i = 0; i < 5; i++) {
+        c.n_past = 0;
+        CHECK(tc_lm_prefill(&m, &c, ids, n, BATCH[i], got, &S, NULL) == TC_LM_OK);
+        CHECK(c.n_past == n && memcmp(got, whole + (size_t)(n - 1) * V, V * sizeof(float)) == 0);
+    }
+    c.n_past = 1;
+    CHECK(tc_lm_prefill(&m, &c, ids, n, 5, got, &S, NULL) == TC_LM_CONTEXT_FULL);
+    CHECK_EQ_U(c.n_past, 1);
+    CHECK(tc_lm_prefill(&m, &c, ids, n, 0, got, &S, NULL) == TC_LM_BAD_ARG);
+    printf("   cache, reference kernels: one token at a time, 4 other cuts, a rewind and"
+           " 5 prefill batches\n     all give the bits of the whole sequence\n");
+
+    m.reference = false;
+    CHECK(run_all(&m, ids, n, whole, NULL, NULL, NULL));
+    CHECK(run_cut(&m, &c, ids, n, ones, one, NULL));
+    within("one at a time vs whole", one, whole, nl, 1e-4);
+    within("one at a time vs torch", one, fixture("lm.logits", nl), nl, 1e-4);
+    tc_pool_t *p = tc_pool_create(4);
+    CHECK(run_cut(&m, &c, ids, n, ones, got, p));
+    CHECK(memcmp(one, got, nl * sizeof(float)) == 0);
+    tc_pool_destroy(p);
+    tc_lm_free(&m);
+}
+
 /* ---- quantized weights: a Q8_0 copy of the model must give the bits of the
  * fp32 model that holds its decoded weights. gemm.h promises that per matmul;
  * here it says the forward hands every matrix over in the right shape. */
@@ -491,6 +569,7 @@ int main(void)
     static const double TIED[5] = { 0.0, 2.5e-5, 2.5e-5, 2e-5, 8e-5 };
     section_model("lm", FX_LM, LM);
     section_model("lm_tied", FX_TIED, TIED);
+    section_cache();
     section_quantized();
     section_contract();
     section_refusals();

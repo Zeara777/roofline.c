@@ -456,3 +456,20 @@ tc_lm_status_t tc_lm_forward(const tc_lm_t *m, tc_lm_cache_t *c,
     c->n_past = total;
     return TC_LM_OK;
 }
+
+tc_lm_status_t tc_lm_prefill(const tc_lm_t *m, tc_lm_cache_t *c,
+                             const int32_t *tokens, int n, int batch,
+                             float *logits, arena_t *scratch, tc_pool_t *pool)
+{
+    if (n < 1 || batch < 1) return TC_LM_BAD_ARG;
+    if (n > c->n_ctx - c->n_past) return TC_LM_CONTEXT_FULL;    /* before any work */
+    for (int i = 0; i < n;) {
+        const int k = n - i < batch ? n - i : batch;
+        const bool last = i + k == n;
+        const tc_lm_status_t st = tc_lm_forward(m, c, tokens + i, k, last ? logits : NULL,
+                                                last ? 1 : 0, scratch, pool, NULL, NULL);
+        if (st != TC_LM_OK) return st;
+        i += k;
+    }
+    return TC_LM_OK;
+}

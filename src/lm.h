@@ -115,6 +115,13 @@ tc_lm_status_t tc_lm_forward(const tc_lm_t *m, tc_lm_cache_t *c,
                              arena_t *scratch, tc_pool_t *pool,
                              tc_lm_tap_fn tap, void *ud);
 
+/* Feed a prompt of any length, at most `batch` tokens per forward, and return
+ * the logits of its last position. Scratch then need only cover `batch` tokens.
+ * n_past stops at the last whole batch that ran if a later one fails. */
+tc_lm_status_t tc_lm_prefill(const tc_lm_t *m, tc_lm_cache_t *c,
+                             const int32_t *tokens, int n, int batch,
+                             float *logits, arena_t *scratch, tc_pool_t *pool);
+
 /* Scratch that a call with n tokens needs when it ends at position n_total, on
  * n_threads threads (1 for a NULL pool). */
 size_t tc_lm_scratch_bytes(const tc_lm_t *m, int n, int n_total, int n_threads);
