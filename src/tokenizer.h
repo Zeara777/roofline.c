@@ -14,10 +14,14 @@
  *        |\s+                              what is left
  *
  *      POSIX regex has no \p{L}, so the pattern is hand-written over the range
- *      tables in unicode_tables.h (Unicode 13.0.0). Two known differences
- *      from a current regex engine follow from those tables: a letter or digit
- *      assigned after Unicode 13 is an "other" here, and U+001C..U+001F are
- *      whitespace here and not there.
+ *      tables in unicode_tables.h. Those are the classes of the `regex`
+ *      package, which is the reference this tokenizer is gated against, taken
+ *      from it one code point at a time (UC_TABLES_SOURCE names its version
+ *      and its Unicode version). So \s is Unicode's White_Space: U+001C to
+ *      U+001F, which Python's str.isspace() accepts, are not in it. Another
+ *      engine with tables of another Unicode version classes the code points
+ *      assigned in between differently, and splits text that has them
+ *      differently.
  *
  *   2. merge    each piece starts as its bytes, and the adjacent pair with the
  *      lowest rank in the file's merge list is joined, leftmost first, until

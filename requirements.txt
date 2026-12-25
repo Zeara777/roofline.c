@@ -73,6 +73,12 @@ open_clip_torch==3.3.0
 packaging==26.3
 pillow==13.0.0
 PyYAML==6.0.3
+# More than a dependency of the exporter: this package running the llama-bpe
+# split pattern is the reference the tokenizer is gated against, and
+# src/unicode_tables.h is its \p{L}, \p{N} and \s (Unicode 17.0.0), code point
+# by code point. A new version can move token ids. Changing this pin means, in
+# the same commit: REGEX_VERSION in tools/gen_unicode_tables.py, the table
+# (--write --new-regex-version) and the tokenizer fixtures.
 regex==2026.9.3
 safetensors==0.8.0
 # Transitive, and the only dependency here that was floating: torch 2.14.0

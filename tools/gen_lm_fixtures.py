@@ -22,6 +22,13 @@ What is written here is the glue between them. That makes this an independent
 check of each stage, and not a comparison with a reference Llama tokenizer:
 none is available offline.
 
+tokenizer.gguf also carries the classes themselves, asked of the `regex`
+package one code point at a time: \\p{L}, \\p{N}, \\s, and what the
+case-insensitive contraction suffixes match. tests/test_tokenizer.c holds the
+engine's table (src/unicode_tables.h) to them on every code point. The table is
+made from the same package by tools/gen_unicode_tables.py; this file does not
+read the table, so the fixture cannot inherit a fault of it.
+
 `lm` writes two tiny random-weight models (lm.gguf, lm_tied.gguf) and what they
 should compute (lm_ref.gguf). The reference forward below is plain torch in
 float64. Its attention, RMS norm and SiLU are torch's own functions and its
@@ -37,7 +44,6 @@ import argparse
 import mmap
 import os
 import random
-import re
 import struct
 import sys
 from pathlib import Path
@@ -170,42 +176,91 @@ TEXTS = [
     "'\u017f'\u017fo long s", "a" * 40, "ab" * 50, " " * 90 + "x", "=" * 70 + "\n",
     "internationalization antidisestablishmentarianism pneumonoultramicroscopic",
     "https://example.com/a/b?c=d&e=f#g user@example.com C:\\dir\\file.txt",
+    # U+001C..U+001F: whitespace to str.isspace(), not to \s
+    "a\x1cb \x1c \x1d\x1e\x1f!\x1c\n\x1c\t\x1f  \x1e x", "!\x1c", "\x1c\t", "  \x1c",
+    "\x1f\n\n\x1f", "1\x1d2\x1e's\x1f",
+    # letters of Unicode 14.0 and 15.0, then of 15.1 to 17.0
+    "x\u0870\u0887y \U00031350\U000323af \ua7c0\ua7c1 \U00010570\U00011f04",
+    "\u088f \u1c89\u1c8a \U0002ebf0\U000323b0\U00033479 \U00013460 q\ua7cb\U00010d4a",
+    # digits of the same two groups; four in a row split after the third
+    "1\U00011f50\U00011f51 \U00016ac0\U0001d2c0\U0001e4f0\U0001e4f1 x\U00011f59",
+    "\U00010d40\U00010d41\U00010d42\U00010d43 9\U0001e5f1 \U00016ff4\U0001ccf0'd",
+    "'\u212a '\u212aelvin \u017f '\u0131",          # Kelvin sign and dotless i: no suffix
 ]
 
+# Code points whose class is not the same in every Unicode version or by every
+# definition of whitespace, in fixed lists so that the texts do not depend on
+# the Python that writes them. The first row of each pair is in Unicode 14.0 or
+# 15.0, the second in 15.1 to 17.0; none is in 13.0.
+EDGE_LETTERS = [0x0870, 0x0887, 0x08C8, 0x9FFD, 0xA7C0, 0x10570, 0x11F04, 0x16A70, 0x1E030,
+                0x31350, 0x323AF,
+                0x088F, 0x1C89, 0xA7CB, 0x105C0, 0x10D4A, 0x11380, 0x13460, 0x16D40, 0x2EBF0,
+                0x323B0, 0x33479]
+EDGE_NUMBERS = [0x11F50, 0x16AC0, 0x1D2C0, 0x1E4F0,
+                0x10D40, 0x116D0, 0x11BF0, 0x16FF4, 0x1CCF0, 0x1E5F1]
+EDGE_OTHER = [0x1C, 0x1D, 0x1E, 0x1F]       # information separators: not \s
 
-def table_classes():
-    """The engine's own classes, parsed from src/unicode_tables.h."""
-    src = (ROOT / "src" / "unicode_tables.h").read_text()
+
+def regex_classes():
+    """The pattern's three classes, asked of the `regex` package for every code
+    point. A surrogate is in none of them."""
+    import regex
     out = {}
-    for name in ("uc_letter", "uc_number", "uc_space"):
-        body = src.split(f"static const uc_range_t {name}[] = {{")[1].split("};")[0]
-        s = set()
-        for lo, hi in re.findall(r"\{0x([0-9A-F]+),0x([0-9A-F]+)\}", body):
-            s.update(range(int(lo, 16), int(hi, 16) + 1))
-        out[name] = s
+    for name, p in (("letter", r"\p{L}"), ("number", r"\p{N}"), ("space", r"\s")):
+        r = regex.compile(p)
+        out[name] = [c for c in range(0x110000) if r.fullmatch(chr(c))]
     return out
 
 
-def random_texts(rng, count):
-    """Strings dense in class changes, over code points that the tables and the
-    `regex` package put in the same class. The two disagree on characters newer
-    than Unicode 13 and on U+001C..U+001F; the counts are printed, because a
-    filter nobody sees is a hidden allowance."""
+def contraction_suffixes(cls):
+    """What follows the apostrophe in the pattern's first alternative, which is
+    case-insensitive: every code point X with 'X a match, and every pair with
+    'XY a match where one of the two is an ASCII letter of 're, 've or 'll."""
     import regex
-    tab = table_classes()
-    agree = {}
-    seen = set()
-    for name, p in (("uc_letter", r"\p{L}"), ("uc_number", r"\p{N}"), ("uc_space", r"\s")):
-        r = regex.compile(p)
-        eng = {c for c in range(0x110000) if not 0xD800 <= c < 0xE000 and r.fullmatch(chr(c))}
-        print(f"  {name:10s} table {len(tab[name])}, regex {len(eng)}, "
-              f"table only {len(tab[name] - eng)}, regex only {len(eng - tab[name])}")
-        agree[name] = sorted(tab[name] & eng)
-        seen |= tab[name] | eng
+    first = PATTERN.split(")|")[0] + ")"
+    assert first == "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r = regex.compile(first)
+    every = [chr(c) for c in range(0x110000)]
+    one = [ord(x) for x in every if r.fullmatch("'" + x)]
+    two = {(ord(x), ord(y)) for y in "eElL" for x in every if r.fullmatch("'" + x + y)}
+    two |= {(ord(x), ord(y)) for x in "rRvVlL" for y in every if r.fullmatch("'" + x + y)}
+    letters = set(cls["letter"])
+    assert letters.issuperset(one) and all(x in letters and y in letters for x, y in two)
+    return one, sorted(two)
+
+
+def add_classes(w, cls):
+    import regex
+    w.add_string("fixtures.regex_version", regex.__version__)
+    for name, cps in cls.items():
+        flat = []
+        for c in cps:
+            if flat and flat[-1] == c - 1:
+                flat[-1] = c
+            else:
+                flat += [c, c]
+        w.add_i32(f"classes.{name}", flat)
+    one, two = contraction_suffixes(cls)
+    w.add_i32("classes.suffix1", one)
+    w.add_i32("classes.suffix2", [c for pair in two for c in pair])
+    print("  classes of regex " + regex.__version__ + ": "
+          + ", ".join(f"{len(v)} {k}" for k, v in cls.items())
+          + f"; {len(one)} one-letter and {len(two)} two-letter contraction suffixes")
+
+
+def random_texts(rng, count, cls):
+    """Strings dense in class changes. The pools are the classes as the `regex`
+    package has them, whole, and the code points whose class depends on the
+    Unicode version or on the definition of whitespace."""
+    for name, edge in (("letter", EDGE_LETTERS), ("number", EDGE_NUMBERS)):
+        assert set(edge) <= set(cls[name]), name
+    seen = set(cls["letter"]) | set(cls["number"]) | set(cls["space"])
+    assert not seen & set(EDGE_OTHER)
     other = [c for c in range(0x21, 0x3000) if c not in seen] + list(range(0x1F300, 0x1F600))
-    pools = [agree["uc_letter"], agree["uc_number"], agree["uc_space"], other,
+    pools = [cls["letter"], cls["number"], cls["space"], other,
              [ord(c) for c in "abcSTRtdmLlvVeE"], [ord(c) for c in "0123456789"],
-             [0x20], [0x0A, 0x0D], [0x27], [0x20, 0x09, 0x0A], [ord(c) for c in ".,;{}[]\"-"]]
+             [0x20], [0x0A, 0x0D], [0x27], [0x20, 0x09, 0x0A], [ord(c) for c in ".,;{}[]\"-"],
+             EDGE_LETTERS, EDGE_NUMBERS, EDGE_OTHER]
     return ["".join(chr(rng.choice(rng.choice(pools))) for _ in range(rng.randint(1, 24)))
             for _ in range(count)]
 
@@ -273,8 +328,10 @@ def make_tokenizer():
     w.add_string("general.architecture", "tc-tokenizer-fixtures")
     w.add_u32("fixtures.seed", SEED)
     add_vocab(w, tokens, types, merges)
+    cls = regex_classes()
+    add_classes(w, cls)
 
-    texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500)
+    texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500, cls)
     add_texts(w, "plain", texts, {
         "ids": [ref.encode(t) for t in texts],
         "pieces": [[len(p.encode("utf-8")) for p in ref.split(t)] for t in texts]})
@@ -345,7 +402,9 @@ def make_tokenizer_real(path):
     w.add_u32("fixtures.seed", SEED + 1)
     w.add_u32("real.n_vocab", len(tokens))
     w.add_u32("real.n_merges", len(merges))
-    texts = TEXTS + [CORPUS] + random_texts(rng, 300)
+    import regex
+    w.add_string("fixtures.regex_version", regex.__version__)
+    texts = TEXTS + [CORPUS] + random_texts(rng, 300, regex_classes())
     ids = [ref.encode(t) for t in texts]
     add_texts(w, "plain", texts, {"ids": ids})
     n = w.write()

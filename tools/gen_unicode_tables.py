@@ -1,78 +1,206 @@
 #!/usr/bin/env python3
-"""Generate src/unicode_tables.h from Python's Unicode database.
+"""Generate src/unicode_tables.h from the classes of the `regex` package.
 
-The llama-bpe pre-tokenizer pattern uses \\p{L}, \\p{N} and \\s. POSIX regex
-has no Unicode property classes, so the pre-tokenizer is hand-written and needs
-its own classification tables. Generating them beats hand-typing ranges and
-makes the result reproducible and auditable.
+The llama-bpe pre-tokenizer pattern uses \\p{L}, \\p{N} and \\s. POSIX regex has
+no Unicode property classes, so the pre-tokenizer in src/tokenizer.c is
+hand-written and needs its own classification tables.
 
-    python3 tools/gen_unicode_tables.py > src/unicode_tables.h
+What the tables must agree with is the reference the tokenizer is gated
+against: the published pattern as the `regex` package runs it (see
+tools/gen_lm_fixtures.py). So the tables are taken from that package's own
+\\p{L}, \\p{N} and \\s, one code point at a time, and not from Python's
+unicodedata: the two carry different Unicode versions and \\s is not
+str.isspace(). MEASURED 2026-12-25, regex 2026.9.3 against Python 3.12
+(Unicode 15.0.0): 9,568 letters and 93 numbers are missing from unicodedata,
+and U+001C..U+001F are whitespace to str.isspace() and not to \\s.
+
+    .venv/bin/python tools/gen_unicode_tables.py --check    # header == package?
+    .venv/bin/python tools/gen_unicode_tables.py --write    # regenerate it
+    .venv/bin/python tools/gen_unicode_tables.py --print    # to stdout
+
+The table depends on the package version and on nothing else, so the version
+is pinned here as well as in requirements.txt. A different installed version is
+refused. To move to a new one: change the pin in requirements.txt and
+REGEX_VERSION below, run --write --new-regex-version, regenerate the tokenizer
+fixtures (tools/gen_lm_fixtures.py tokenizer, tokenizer-real), and commit all
+of it together. `make test` then checks the table against the classes the
+fixture generator took from the package (tests/test_tokenizer.c).
 """
+import argparse
+import importlib.metadata
+import os
+import re
 import sys
-import unicodedata
+from pathlib import Path
 
+REGEX_VERSION = "2026.9.3"      # the same pin as requirements.txt
+
+HEADER = Path(__file__).resolve().parent.parent / "src" / "unicode_tables.h"
 MAX_CP = 0x110000
+# name in the header, the construct as the pattern writes it
+CLASSES = (("uc_letter", r"\p{L}"), ("uc_number", r"\p{N}"), ("uc_space", r"\s"))
 
 
-def ranges_for(pred):
-    """Collapse the codepoints satisfying pred into (lo, hi) inclusive ranges."""
-    out, start, prev = [], None, None
-    for cp in range(MAX_CP):
-        if pred(cp):
-            if start is None:
-                start = cp
-            prev = cp
-        elif start is not None:
-            out.append((start, prev))
-            start = None
-    if start is not None:
-        out.append((start, prev))
+def members(pattern):
+    """Every code point the construct matches. Surrogates are asked too: they
+    are in none of the classes, and the tokenizer refuses them before this."""
+    import regex
+    r = regex.compile(pattern)
+    return {cp for cp in range(MAX_CP) if r.fullmatch(chr(cp))}
+
+
+def to_ranges(cps):
+    """Collapse code points into (lo, hi) inclusive ranges."""
+    out = []
+    for cp in sorted(cps):
+        if out and out[-1][1] == cp - 1:
+            out[-1][1] = cp
+        else:
+            out.append([cp, cp])
     return out
 
 
-def cat(cp):
-    return unicodedata.category(chr(cp))
+def unicode_version():
+    """The Unicode version the package says it carries. It has no attribute
+    for it; its description states it in one sentence."""
+    text = importlib.metadata.metadata("regex").get_payload() or ""
+    text += importlib.metadata.metadata("regex").get("Description", "") or ""
+    m = re.search(r"supports Unicode (\d+\.\d+\.\d+)", text)
+    if m is None:
+        sys.exit("ABORT: the regex package's description no longer states its "
+                 "Unicode version; find it and record it by hand.")
+    return m.group(1)
 
 
-# \p{L} — Lu Ll Lt Lm Lo.  \p{N} — Nd Nl No.
-is_letter = lambda cp: cat(cp)[0] == "L"
-is_number = lambda cp: cat(cp)[0] == "N"
+def classes(allow_new):
+    import regex
+    if regex.__version__ != REGEX_VERSION and not allow_new:
+        sys.exit(f"ABORT: regex {regex.__version__} is installed; this table is "
+                 f"defined by regex {REGEX_VERSION}.\n"
+                 f"  A different version can class code points differently, and "
+                 f"the tokenizer's ids with them.\n"
+                 f"  To move the table on purpose, see the top of this file "
+                 f"(--new-regex-version).")
+    got = {name: members(pattern) for name, pattern in CLASSES}
 
-# \s — Unicode whitespace. Zs plus the ASCII controls regex engines treat as
-# whitespace, plus the line/paragraph separators.
-WS_EXTRA = {0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x85}
-is_space = lambda cp: cat(cp) in ("Zs", "Zl", "Zp") or cp in WS_EXTRA
+    # What the hand-written matcher in src/tokenizer.c takes for granted.
+    L, N, S = got["uc_letter"], got["uc_number"], got["uc_space"]
+    everything = set(range(MAX_CP))
+    assumed = {
+        "the three classes are disjoint": not (L & N or L & S or N & S),
+        r"\r, \n and the space are \s": {0x0A, 0x0D, 0x20} <= S,
+        r"[^\r\n\p{L}\p{N}] is the complement":
+            members(r"[^\r\n\p{L}\p{N}]") == everything - L - N - {0x0A, 0x0D},
+        r"[^\s\p{L}\p{N}] is the complement":
+            members(r"[^\s\p{L}\p{N}]") == everything - L - N - S,
+        r"\S is the complement of \s": members(r"\S") == everything - S,
+    }
+    for what, holds in assumed.items():
+        if not holds:
+            sys.exit(f"ABORT: not true for regex {regex.__version__}: {what}. "
+                     f"src/tokenizer.c relies on it.")
+    return regex.__version__, got
 
 
-def emit(name, rs):
-    print(f"/* {len(rs)} ranges */")
-    print(f"static const uc_range_t {name}[] = {{")
-    for i in range(0, len(rs), 4):
-        row = "".join(f" {{0x{lo:05X},0x{hi:05X}}}," for lo, hi in rs[i:i + 4])
-        print("   " + row)
-    print("};")
-    print(f"#define {name.upper()}_N ((int)(sizeof {name} / sizeof {name}[0]))")
-    print()
+def render(version, got):
+    out = []
+    put = out.append
+    put("/* GENERATED by tools/gen_unicode_tables.py — do not edit by hand.")
+    put(" *")
+    put(" * The classes of the llama-bpe split pattern, exactly as the `regex` package")
+    put(" * gives them: for every code point, \\p{L}, \\p{N} and \\s were asked of")
+    put(f" * regex {version}, which carries Unicode {unicode_version()}. That package running the")
+    put(" * published pattern is the reference the tokenizer is gated against, so its")
+    put(" * classes are the definition here; Python's unicodedata is not used.")
+    put(" *")
+    put(" * Check:      tools/gen_unicode_tables.py --check   (needs that package)")
+    put(" *             make test                             (needs nothing: test_tokenizer")
+    put(" *             compares every code point with tests/fixtures/tokenizer.gguf)")
+    put(" * Regenerate: tools/gen_unicode_tables.py --write")
+    put(" */")
+    put("#ifndef TC_UNICODE_TABLES_H")
+    put("#define TC_UNICODE_TABLES_H")
+    put("")
+    put(f'#define UC_TABLES_SOURCE "regex {version}, Unicode {unicode_version()}"')
+    put("")
+    put("typedef struct { unsigned int lo, hi; } uc_range_t;")
+    put("")
+    for name, pattern in CLASSES:
+        rs = to_ranges(got[name])
+        put(f"/* {pattern}: {len(got[name])} code points in {len(rs)} ranges */")
+        put(f"static const uc_range_t {name}[] = {{")
+        for i in range(0, len(rs), 4):
+            put("   " + "".join(f" {{0x{lo:05X},0x{hi:05X}}}," for lo, hi in rs[i:i + 4]))
+        put("};")
+        put(f"#define {name.upper()}_N ((int)(sizeof {name} / sizeof {name}[0]))")
+        put("")
+    put("#endif /* TC_UNICODE_TABLES_H */")
+    return "\n".join(out) + "\n"
+
+
+def parse(text):
+    """The classes a header holds, read back from its ranges."""
+    out = {}
+    for name, _ in CLASSES:
+        body = text.split(f"static const uc_range_t {name}[] = {{")[1].split("};")[0]
+        cps = set()
+        for lo, hi in re.findall(r"\{0x([0-9A-F]+),0x([0-9A-F]+)\}", body):
+            cps.update(range(int(lo, 16), int(hi, 16) + 1))
+        out[name] = cps
+    return out
+
+
+def check(version, got):
+    """Every class of the header against the package, for every code point,
+    then the text. Returns the number of problems."""
+    text = HEADER.read_text()
+    have = parse(text)
+    bad = 0
+    for name, pattern in CLASSES:
+        only_h, only_p = sorted(have[name] - got[name]), sorted(got[name] - have[name])
+        bad += len(only_h) + len(only_p)
+        line = (f"  {name:10s} {pattern:6s} header {len(have[name]):6d}  "
+                f"regex {len(got[name]):6d}  header only {len(only_h)}  regex only {len(only_p)}")
+        for label, cps in (("header only", only_h), ("regex only", only_p)):
+            if cps:
+                line += f"\n      {label}: " + " ".join(f"U+{c:04X}" for c in cps[:8]) \
+                        + (" ..." if len(cps) > 8 else "")
+        print(line)
+    if bad == 0 and text != render(version, got):
+        print("  the classes agree, but the file is not what --write produces "
+              "(edited by hand, or made by another version of this script)")
+        bad = 1
+    print(f"{HEADER.name}: " + ("matches" if bad == 0 else "DOES NOT match")
+          + f" regex {version} on all {MAX_CP} code points")
+    return bad
 
 
 def main():
-    L, N, S = ranges_for(is_letter), ranges_for(is_number), ranges_for(is_space)
-    print("/* GENERATED by tools/gen_unicode_tables.py — do not edit by hand.")
-    print(f" * Python {sys.version.split()[0]}, Unicode {unicodedata.unidata_version}.")
-    print(" * Regenerate with: python3 tools/gen_unicode_tables.py > src/unicode_tables.h")
-    print(" */")
-    print("#ifndef TC_UNICODE_TABLES_H")
-    print("#define TC_UNICODE_TABLES_H")
-    print()
-    print("typedef struct { unsigned int lo, hi; } uc_range_t;")
-    print()
-    emit("uc_letter", L)
-    emit("uc_number", N)
-    emit("uc_space", S)
-    print("#endif /* TC_UNICODE_TABLES_H */")
-    ltot = sum(h - l + 1 for l, h in L)
-    ntot = sum(h - l + 1 for l, h in N)
-    print(f"/* letters: {ltot} codepoints, numbers: {ntot} */")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true",
+                      help="compare src/unicode_tables.h with the package; exit 1 if they differ")
+    mode.add_argument("--write", action="store_true", help="write src/unicode_tables.h")
+    mode.add_argument("--print", action="store_true", help="print the header to stdout")
+    ap.add_argument("--new-regex-version", action="store_true",
+                    help=f"run although the installed regex is not {REGEX_VERSION}: "
+                         f"the table is being moved to a new version on purpose")
+    args = ap.parse_args()
+
+    version, got = classes(args.new_regex_version)
+    if args.check:
+        sys.exit(1 if check(version, got) else 0)
+    text = render(version, got)
+    if args.print:
+        sys.stdout.write(text)
+        return
+    # Written whole or not at all: a redirect would empty the header before a
+    # refusal above could be printed.
+    tmp = HEADER.with_suffix(".h.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, HEADER)
+    print(f"wrote {HEADER}  (regex {version}: "
+          + ", ".join(f"{len(got[n])} {p}" for n, p in CLASSES) + ")")
 
 
 # Guarded so that an import only defines the functions. Without it, importing

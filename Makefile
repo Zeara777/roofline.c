@@ -100,7 +100,7 @@ TEST_SRC += tests/test_tokenizer.c tests/test_lm.c tests/test_sampler.c \
             tests/test_json_mask.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
-.PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards
+.PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards tables-check
 .SECONDARY:
 all: tools test
 
@@ -160,6 +160,14 @@ test: disk $(TESTS)
 	done; \
 	if [ $$fail -eq 0 ]; then printf '\033[32mall tests passed\033[0m\n'; \
 	else printf '\033[31mTESTS FAILED\033[0m\n'; exit 1; fi
+
+# src/unicode_tables.h against the `regex` package it is generated from, on
+# every code point. Needs the export .venv. `make test` needs no Python: it
+# holds the table to the classes that tests/fixtures/tokenizer.gguf took from
+# the same package.
+PY ?= .venv/bin/python
+tables-check:
+	@$(PY) tools/gen_unicode_tables.py --check
 
 # --- security guards ---------------------------------------------------------
 # The commit-time gate is git's pre-commit hook, not a make target: it has to

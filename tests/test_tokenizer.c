@@ -7,6 +7,12 @@
  * cover: no reference Llama tokenizer was available offline, so agreement with
  * one is not claimed here.
  *
+ * tokenizer.gguf also holds the pattern's character classes as the `regex`
+ * package has them, taken from it one code point at a time. The splitter is
+ * held to them on every code point, which is the gate on src/unicode_tables.h:
+ * that table is generated from the same package, and this is where a table
+ * from another Unicode version, or another idea of whitespace, would show.
+ *
  * tokenizer.gguf holds a 448-token vocabulary trained for the purpose, and runs
  * everywhere. tokenizer_real.gguf holds texts and expected ids for the real
  * Llama-3 vocabulary and needs the model file that has it:
@@ -171,6 +177,11 @@ static void section_by_hand(void)
         " .,!|x", ".\n\n|x", " \n \n| x", " \n \n|  | x", "a|   ", "a|  | b", "\r\n|a",
         "((|a", "\"a|\":", "$a|$|1", "\xC3\xA9t\xC3\xA9", "a|\xCC\x81",     /* e-acute; a combining mark is not \p{L} */
         "\xC2\xA0\x61",                                     /* NBSP leads a word */
+        /* U+001C..U+001F are not \s: they join punctuation and end a whitespace run */
+        "!\x1C", "\x1C|\t", " | \x1F", "\x1D\n|\x1E", "\x1F|1|\x1F",
+        /* U+0870, a letter since Unicode 14; U+10D40, a digit since 16 */
+        "a\xE0\xA1\xB0", "1\xF0\x90\xB5\x80|\xE0\xA1\xB0",
+        "\xF0\x90\xB5\x80\xF0\x90\xB5\x80\xF0\x90\xB5\x80|\xF0\x90\xB5\x80",
     };
     for (size_t i = 0; i < sizeof CASE / sizeof CASE[0]; i++) {
         char text[64];
@@ -191,6 +202,131 @@ static void section_by_hand(void)
         if (!ok) fprintf(stderr, "  by hand: \"%s\"\n", CASE[i]);
     }
     CHECK_EQ_U(tc_tok_next_piece("", 0), 0);
+}
+
+/* ---- the classes, on every code point */
+
+#define N_CP 0x110000u
+
+static size_t utf8_put(uint32_t cp, char *s)
+{
+    if (cp < 0x80u)    { s[0] = (char)cp; return 1; }
+    if (cp < 0x800u)   { s[0] = (char)(0xC0u | (cp >> 6)); s[1] = (char)(0x80u | (cp & 0x3Fu)); return 2; }
+    if (cp < 0x10000u) { s[0] = (char)(0xE0u | (cp >> 12)); s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                         s[2] = (char)(0x80u | (cp & 0x3Fu)); return 3; }
+    s[0] = (char)(0xF0u | (cp >> 18));              s[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    s[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));     s[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+/* The length of the first piece of: head, then the code points, then tail. */
+static size_t probe(const char *head, uint32_t x, uint32_t y, const char *tail, size_t *body)
+{
+    char s[16];
+    size_t n = strlen(head);
+    memcpy(s, head, n);
+    *body = n + utf8_put(x, s + n);
+    if (y != 0) *body += utf8_put(y, s + *body);
+    n = strlen(tail);
+    memcpy(s + *body, tail, n);
+    return tc_tok_next_piece(s, *body + n);
+}
+
+/* The class of a code point as the splitter shows it, with no access to its
+ * table. After a letter, a letter extends the piece and nothing else does; the
+ * same for a digit after a digit. Between a tab and a newline only whitespace
+ * lets the three be one piece. 1 letter, 2 number, 3 whitespace, 0 other. */
+static int class_shown(uint32_t cp)
+{
+    size_t b;
+    if (probe("a", cp, 0, "", &b) == b) return 1;
+    if (probe("1", cp, 0, "", &b) == b) return 2;
+    if (probe("\t", cp, 0, "\n", &b) == b + 1) return 3;
+    return 0;
+}
+
+static void section_classes(const gguf_t *fx)
+{
+    static const char *const NAME[] = { "", "classes.letter", "classes.number", "classes.space" };
+    uint8_t *want = calloc(N_CP, 1);
+    if (want == NULL) exit(1);
+    bool lists_ok = true;
+    for (int k = 1; k <= 3; k++) {
+        const gguf_tensor_t *t = tensor(fx, NAME[k], GGML_TYPE_I32);
+        const int32_t *r = t->data;
+        lists_ok = lists_ok && t->n_elem % 2 == 0;
+        for (uint64_t i = 0; lists_ok && i + 1 < t->n_elem; i += 2) {
+            lists_ok = r[i] >= 0 && r[i] <= r[i + 1] && (uint32_t)r[i + 1] < N_CP;
+            for (int32_t c = r[i]; lists_ok && c <= r[i + 1]; c++) {
+                lists_ok = want[c] == 0;                    /* the classes are disjoint */
+                want[c] = (uint8_t)k;
+            }
+        }
+    }
+    CHECK(lists_ok);
+
+    size_t count[4] = { 0 }, wrong[4] = { 0 }, shown = 0;
+    for (uint32_t cp = 0; cp < N_CP; cp++) {
+        if (cp >= 0xD800u && cp <= 0xDFFFu) { wrong[want[cp]] += want[cp] != 0; continue; }
+        const int got = class_shown(cp);
+        count[want[cp]]++;
+        if (got != want[cp]) {
+            wrong[want[cp]]++;
+            if (shown++ < 8)
+                fprintf(stderr, "  U+%04X is class %d here and class %d in the fixture\n",
+                        (unsigned)cp, got, (int)want[cp]);
+        }
+    }
+    for (int k = 0; k <= 3; k++) CHECK_EQ_U(wrong[k], 0);
+    CHECK(count[1] > 100000 && count[2] > 1000 && count[3] >= 25);
+
+    /* The contraction suffixes are matched without regard to case, and case is
+     * Unicode's: the long s is an s. A suffix is a letter, so the letters are
+     * enough to ask. After 'X the piece ends only when X is a suffix. */
+    const gguf_tensor_t *one = tensor(fx, "classes.suffix1", GGML_TYPE_I32),
+                        *two = tensor(fx, "classes.suffix2", GGML_TYPE_I32);
+    const int32_t *s1 = one->data, *s2 = two->data;
+    const size_t n1 = (size_t)one->n_elem, n2 = (size_t)two->n_elem / 2;
+    bool letters_only = n1 > 0 && n2 > 0 && n2 <= 64 && two->n_elem % 2 == 0;
+    for (size_t i = 0; letters_only && i < n1; i++)
+        letters_only = s1[i] >= 0 && (uint32_t)s1[i] < N_CP && want[s1[i]] == 1;
+    for (size_t i = 0; letters_only && i < 2 * n2; i++)
+        letters_only = s2[i] >= 0 && (uint32_t)s2[i] < N_CP && want[s2[i]] == 1;
+    CHECK(letters_only);
+
+    static const char FIRST[] = "rRvVlL", SECOND[] = "eElL";
+    size_t found1 = 0, extra = 0;
+    bool seen2[64] = { false };
+    for (uint32_t cp = 0; letters_only && cp < N_CP; cp++) {
+        if (want[cp] != 1) continue;
+        size_t b;
+        if (probe("'", cp, 0, "a", &b) == b) {
+            if (found1 < n1 && (uint32_t)s1[found1] == cp) found1++;
+            else extra++;
+        }
+        for (size_t j = 0; j < sizeof FIRST + sizeof SECOND - 2; j++) {
+            const bool lead = j < sizeof FIRST - 1;
+            const uint32_t x = lead ? (uint32_t)FIRST[j] : cp,
+                           y = lead ? cp : (uint32_t)SECOND[j - (sizeof FIRST - 1)];
+            if (probe("'", x, y, "a", &b) != b) continue;
+            size_t at = 0;
+            while (at < n2 && !((uint32_t)s2[2 * at] == x && (uint32_t)s2[2 * at + 1] == y)) at++;
+            if (at < n2) seen2[at] = true;
+            else extra++;
+        }
+    }
+    size_t found2 = 0;
+    for (size_t i = 0; i < n2; i++) found2 += seen2[i];
+    CHECK_EQ_U(found1, n1);
+    CHECK_EQ_U(found2, n2);
+    CHECK_EQ_U(extra, 0);
+
+    gguf_str_t v = { "?", 1 };
+    gguf_get_str(fx, "fixtures.regex_version", &v);
+    printf("   classes: %zu letters, %zu numbers, %zu whitespace, %zu others, each code point as\n"
+           "   regex %.*s has it; %zu + %zu contraction suffixes\n",
+           count[1], count[2], count[3], count[0], (int)v.len, v.ptr, n1, n2);
+    free(want);
 }
 
 static void section_contract(const tc_tokenizer_t *t)
@@ -381,6 +517,7 @@ int main(void)
     if (!loaded) { fprintf(stderr, "  %s\n", t.err); return 1; }
 
     section_by_hand();
+    section_classes(&g);
     section_fixture(&t, &g);
     section_contract(&t);
     section_refusals(&g);

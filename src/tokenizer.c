@@ -49,7 +49,9 @@ static bool in_ranges(const uc_range_t *r, int n, uint32_t cp)
 typedef enum { C_END, C_NEWLINE, C_SPACE, C_LETTER, C_NUMBER, C_OTHER } cls_t;
 
 /* Class and length of the code point at s. C_NEWLINE is \r or \n, which are
- * whitespace too; C_SPACE is the rest of \s. */
+ * whitespace too; C_SPACE is the rest of \s. The three tables are disjoint,
+ * and \r, \n and the space are in uc_space: the generator refuses to write
+ * them otherwise, and the code below relies on it. */
 static cls_t classify(const unsigned char *s, size_t n, uint32_t *cp, size_t *len)
 {
     *len = utf8_get(s, n, cp);

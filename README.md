@@ -529,21 +529,39 @@ family. Vocabulary, merges, token types and the pre-tokenizer's name are read
 from the GGUF, and a file that lacks one of them, or names a pre-tokenizer other
 than `llama-bpe`, is refused. The split pattern uses `\p{L}`, `\p{N}` and `\s`,
 which no libc regex has, so it is hand-written over the range tables in
-`src/unicode_tables.h`. The merges run on a heap that is gated against the plain
+`src/unicode_tables.h`. Those tables are the classes of the `regex` package
+itself, asked one code point at a time (`tools/gen_unicode_tables.py`; regex
+2026.9.3, which carries Unicode 17.0.0), because that package running the
+published pattern is the reference the ids are gated against. Python's own
+Unicode database is not the same thing: against Python 3.12 the package has
+9,568 more letters and 93 more numbers, and its `\s` leaves out U+001C to
+U+001F, which `str.isspace()` accepts. The merges run on a heap that is gated against the plain
 definition, `tc_ref_bpe`. Control tokens such as `<|eot_id|>` are recognised in
 the text only when the caller asks for it, so text from outside cannot spell one.
 
 The gate is equality of splits and ids, and a byte-exact round trip
-(`test_tokenizer`, 1534 texts on a 448-token vocabulary trained for the fixture).
+(`test_tokenizer`, 1545 texts on a 448-token vocabulary trained for the fixture).
 The expected values come from the published pattern run by the `regex` package
 and from the merge loop of open_clip's own tokenizer, not from a port of this
 code. With `TC_REAL_GGUF` set to a Llama-3 file the same check runs on the real
-128,256-token vocabulary: 332 texts, 6,019 ids, all equal.
+128,256-token vocabulary: 343 texts, 7,529 ids, all equal. The texts include
+U+001C to U+001F, letters first assigned in each Unicode version from 14.0 to
+17.0, and digits from each of those that added any (14.0, 15.0, 16.0, 17.0).
 
-What that does not show: no reference Llama tokenizer was available offline, so
-agreement with one is **not verified**. Two differences are known. Letters and
-digits added after Unicode 13 are classed as punctuation, and U+001C to U+001F
-count as whitespace here but not in a current regex engine.
+The tables have their own gate. The fixture carries the package's three classes
+and its case-insensitive contraction suffixes, and the test reads the class of
+each of the 1,112,064 code points off the splitter and requires the same one:
+145,672 letters, 1,924 numbers, 25 whitespace. With the tables this engine had
+until 2026-12-25 (Python 3.10's, Unicode 13.0.0) that test reports 14,431
+letters, 143 numbers and 4 whitespace characters in the wrong class, and 46 of
+the 343 real-vocabulary texts encode to other ids. `make tables-check` compares
+the header with the installed package directly; the generator refuses any
+`regex` version but the pinned one.
+
+What that does not show: the `regex` package running the pattern is one
+reference. The tokenizer of the model's own library was not run here, so
+agreement with it is **not verified**. An engine whose tables are of another
+Unicode version will class the code points assigned in between differently.
 
 **`lm_ops.c`** — the reference ops the family needs beyond `ops.c`: RMSNorm,
 SwiGLU, rotary embedding, and causal grouped-query attention over a key/value
