@@ -4,10 +4,18 @@
 Stage 01 of the ViT path. Two modes:
 
   --config-only   Print the architecture and preprocessing. Needs NO torch —
-                  it reads open_clip_config.json from the hub. Run this first.
+                  it reads open_clip_config.json from the hub at the pinned
+                  revision and checks its sha256. Run this first.
 
   (default)       Load the model, write <out>.gguf (weights) and
                   <out>-fixtures.gguf (reference activations for the C tests).
+
+The export reads two files and no others: the config and the weights that
+fetch_pinned() has just hashed against tools/model-pins.json. They are handed
+to open_clip as a local directory that holds nothing else, so the library has
+no name left to resolve on the hub. Before this, open_clip was given the repo
+name and asked the hub for `main` a second time: the pinned revision was
+checked, and then whatever `main` was by then got loaded.
 
 Fixtures are written as GGUF so the C test harness reads them with the loader
 it already has, rather than inventing a second file format.
@@ -23,9 +31,12 @@ checkpoint is ~1.6 GB.
 import argparse
 import hashlib
 import json
+import os
 import re
+import socket
 import ssl
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -120,14 +131,30 @@ def _ssl_ctx():
 
 
 PINS_PATH = Path(__file__).resolve().parent / "model-pins.json"
+CONFIG_NAME = "open_clip_config.json"
+# The checkpoint spellings open_clip looks for in a local directory.
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pth")
 
 
 def _sha256(path):
+    """sha256 of a file, and which file that was: device, inode, size, mtime.
+    The second value is compared again after the load (_same_file)."""
     h = hashlib.sha256()
     with open(path, "rb") as fh:
+        st = os.fstat(fh.fileno())
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+    return h.hexdigest(), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _same_file(path, ident):
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == ident
+
+
+def load_pin(model):
+    pins = json.loads(PINS_PATH.read_text()) if PINS_PATH.exists() else {}
+    return pins.get(model)
 
 
 def fetch_pinned(model, allow_unpinned):
@@ -139,15 +166,16 @@ def fetch_pinned(model, allow_unpinned):
     and executed on the strength of the registry's word. HTTPS proves you talked
     to huggingface.co. It does not prove the repo holds what it held last week.
 
-    Returns the resolved revision. Aborts on any mismatch — a checkpoint whose
-    bytes changed is not a smaller problem than one that failed to download.
+    Returns the pin and the verified files, {name: (real path, identity)}.
+    Those paths are the only ones the export may read afterwards. Aborts on any
+    mismatch — a checkpoint whose bytes changed is not a smaller problem than
+    one that failed to download.
     """
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError
 
     repo = model.split("hf-hub:", 1)[-1]
-    pins = json.loads(PINS_PATH.read_text()) if PINS_PATH.exists() else {}
-    pin = pins.get(model)
+    pin = load_pin(model)
 
     if pin is None and not allow_unpinned:
         sys.exit(f"ABORT: no pin for '{model}' in {PINS_PATH.name}.\n"
@@ -158,7 +186,7 @@ def fetch_pinned(model, allow_unpinned):
     # open_clip asks for these two by name; keep the list in sync if that changes.
     names = list(want) or ["open_clip_config.json", "open_clip_model.safetensors"]
 
-    got, resolved = {}, revision
+    got, verified, resolved = {}, {}, revision
     for name in names:
         try:
             local = hf_hub_download(repo, name, revision=revision)
@@ -166,7 +194,12 @@ def fetch_pinned(model, allow_unpinned):
             if name in want:
                 sys.exit(f"ABORT: pinned file '{name}' is not in {repo}@{revision}")
             continue
-        got[name] = _sha256(local)
+        # The cache entry is a link to a blob. Hash the blob through its real
+        # path and keep that path, so that what is loaded later is the file
+        # that was hashed and not whatever the link says by then.
+        real = os.path.realpath(local)
+        got[name], ident = _sha256(real)
+        verified[name] = (real, ident)
         # The cache lays snapshots out as .../snapshots/<commit>/<name>; that
         # commit is the revision actually served, which is what we want to
         # report when the caller passed None.
@@ -193,16 +226,122 @@ def fetch_pinned(model, allow_unpinned):
 
     print(f"pin ok: {repo}@{revision[:12]}  "
           f"{len(want)} file(s) sha256-verified  license {pin.get('license', '?')}")
-    return pin
+    return pin, verified
 
-def fetch_config(repo, cached=None):
-    """Read open_clip_config.json from a local path if given, else the hub."""
-    if cached:
-        with open(cached) as fh:
-            return json.load(fh)
-    url = f"https://huggingface.co/{repo}/raw/main/open_clip_config.json"
-    with urllib.request.urlopen(url, timeout=30, context=_ssl_ctx()) as r:
-        return json.load(r)
+
+# ---- after verification: nothing is resolved again -------------------------
+
+_NET_ATTEMPTS = []
+
+
+def seal_network():
+    """Refuse every name lookup and internet connection from here on, and keep
+    a list of what was tried.
+
+    Once the files are verified the export has no reason to talk to anyone. A
+    library that still tries is resolving something this script did not hash,
+    which is the fault this function is here for. Libraries tend to catch a
+    failed request and carry on with a fallback, so the list is read again
+    before anything is written (check_sealed). What it cannot see: a native
+    extension that opens its own sockets.
+    """
+    def refuse(what, target):
+        _NET_ATTEMPTS.append(f"{what} {target}")
+        raise OSError(f"export_vit_gguf: {what} {target} after the files were "
+                      f"verified; nothing may be resolved again")
+
+    def guard(method):
+        def guarded(self, address, *a, **k):
+            if self.family in (socket.AF_INET, socket.AF_INET6):
+                refuse("connect", address)
+            return method(self, address, *a, **k)
+        return guarded
+
+    socket.socket.connect = guard(socket.socket.connect)
+    socket.socket.connect_ex = guard(socket.socket.connect_ex)
+    socket.getaddrinfo = lambda host, *a, **k: refuse("getaddrinfo", host)
+
+
+def check_sealed():
+    if _NET_ATTEMPTS:
+        sys.exit("ABORT: the network was asked for after verification:\n  "
+                 + "\n  ".join(_NET_ATTEMPTS)
+                 + "\n  Nothing is written. Whatever asked was about to read "
+                   "something that is not in the pin.")
+
+
+def verified_config(pin, verified):
+    """The config, parsed from bytes whose sha256 is checked on those bytes."""
+    if CONFIG_NAME not in verified:
+        sys.exit(f"ABORT: '{CONFIG_NAME}' is not among the verified files "
+                 f"({sorted(verified)}). The export reads it, so it must be "
+                 f"pinned in {PINS_PATH.name}.")
+    raw = Path(verified[CONFIG_NAME][0]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin["files"][CONFIG_NAME]:
+        sys.exit(f"ABORT: {CONFIG_NAME} changed on disk after it was verified.")
+    return raw, json.loads(raw)
+
+
+def verified_weights(verified):
+    """The one weights file of the pin. None, or more than one, is refused:
+    which of two checkpoints gets loaded must not be a library's choice."""
+    names = [n for n in verified if n.endswith(WEIGHT_SUFFIXES)]
+    if len(names) != 1:
+        sys.exit(f"ABORT: the verified files {sorted(verified)} hold "
+                 f"{len(names)} weights files ({', '.join(WEIGHT_SUFFIXES)}); "
+                 f"the export needs exactly one, pinned in {PINS_PATH.name}.")
+    return names[0], verified[names[0]]
+
+
+def check_tensors_from(path, visual):
+    """Every tensor about to be exported equals, bit for bit, the tensor of
+    that name in the verified file. Returns how many were compared.
+
+    The loader between the file and the model is a library's. This states the
+    result without relying on it: a checkpoint found somewhere else, a silent
+    random initialisation or a converted tensor all stop here."""
+    import torch
+    from safetensors import safe_open
+    n = 0
+    with safe_open(path, framework="pt") as f:
+        names = set(f.keys())
+        for k, t in visual.state_dict().items():
+            src = "visual." + k
+            if src not in names:
+                sys.exit(f"ABORT: model tensor '{src}' is not in the verified weights file")
+            ref = f.get_tensor(src)
+            if ref.dtype != t.dtype or ref.shape != t.shape or not torch.equal(ref, t):
+                sys.exit(f"ABORT: model tensor '{src}' differs from the verified weights file")
+            n += 1
+    return n
+
+
+def config_only(args, repo):
+    """The config for --config-only, and a line that says where it came from
+    and whether it is the pinned one. No torch, no huggingface_hub."""
+    pin = load_pin(args.model)
+    want = pin["files"].get(CONFIG_NAME) if pin else None
+    if args.config_file:
+        raw = Path(args.config_file).read_bytes()
+        source = f"file: {args.config_file}"
+    else:
+        if pin is None and not args.allow_unpinned:
+            sys.exit(f"ABORT: no pin for '{args.model}' in {PINS_PATH.name}.\n"
+                     f"  Re-run with --allow-unpinned to read the config of `main`, unverified.")
+        revision = pin["revision"] if pin else "main"
+        url = f"https://huggingface.co/{repo}/resolve/{revision}/{CONFIG_NAME}"
+        with urllib.request.urlopen(url, timeout=30, context=_ssl_ctx()) as r:
+            raw = r.read()
+        source = f"hub: {repo}@{revision[:12]}"
+    if want is None:
+        source += ", UNVERIFIED: no pinned sha256 for it"
+    elif hashlib.sha256(raw).hexdigest() == want:
+        source += ", sha256 matches the pin"
+    elif args.config_file:
+        source += ", NOT the pinned config: sha256 differs"
+    else:
+        sys.exit(f"ABORT: {CONFIG_NAME} at {repo}@{revision} does not match its pin.")
+    return json.loads(raw), source
 
 
 def describe(cfg, source):
@@ -253,18 +392,42 @@ def describe(cfg, source):
                 image=image, tokens=tokens, embed_dim=m["embed_dim"], pre=p)
 
 
-def export(args, spec):
-    import numpy as np
+def export(args):
+    # Verify before torch touches the file, not after. From the next line on,
+    # the verified paths are the only input and the network is refused.
+    pin, verified = fetch_pinned(args.model, args.allow_unpinned)
+    seal_network()
+
+    repo = args.model.split("hf-hub:", 1)[-1]
+    cfg_raw, cfg = verified_config(pin, verified)
+    spec = describe(cfg, f"verified: {repo}@{pin['revision'][:12]}")
+    w_name, (w_path, w_ident) = verified_weights(verified)
+
     import torch
     import open_clip
 
-    # Verify before torch touches the file, not after.
-    pin = fetch_pinned(args.model, args.allow_unpinned)
-
-    print(f"\nloading {args.model} ...")
-    model, _, preprocess = open_clip.create_model_and_transforms(args.model)
+    print(f"\nloading {args.model} from the verified files ...")
+    # A directory that holds the verified config and the verified weights and
+    # nothing else. `local-dir:` makes open_clip read both from there; given
+    # the repo name instead, it asks the hub for `main` again. Without
+    # require_pretrained, a checkpoint it fails to find is a warning and a
+    # randomly initialised model.
+    with tempfile.TemporaryDirectory(prefix="roofline-verified-") as stage:
+        (Path(stage) / CONFIG_NAME).write_bytes(cfg_raw)
+        os.symlink(w_path, Path(stage) / w_name)
+        model, _, _ = open_clip.create_model_and_transforms(
+            f"local-dir:{stage}", require_pretrained=True)
     model.eval()
     visual = model.visual
+
+    if not _same_file(w_path, w_ident):
+        sys.exit(f"ABORT: {w_name} changed on disk between its verification and its load.")
+    if w_name.endswith(".safetensors"):
+        n = check_tensors_from(w_path, visual)
+        print(f"loaded = verified: {n} tensors bit-equal to {w_name}")
+    else:
+        print(f"NOT CHECKED tensor by tensor: {w_name} is not a safetensors file")
+    check_sealed()
 
     # ---- weights ----
     w = GGUFWriter(args.out)
@@ -338,6 +501,7 @@ def export(args, spec):
     f.add_tensor("ref.embedding", emb.detach().cpu().float().numpy())
     n = emb / emb.norm(dim=-1, keepdim=True)
     f.add_tensor("ref.embedding_normalized", n.detach().cpu().float().numpy())
+    check_sealed()
     tot = f.write()
     print(f"wrote {f.path}  ({tot/1e3:.1f} KB)")
     print(f"  embedding norm {float(emb.norm()):.6f}  first 4 {emb[0,:4].tolist()}")
@@ -351,20 +515,23 @@ def main():
     ap.add_argument("--config-only", action="store_true",
                     help="print the architecture without loading torch")
     ap.add_argument("--config-file",
-                    help="read open_clip_config.json locally instead of the hub")
+                    help="with --config-only: read open_clip_config.json from "
+                         "this file instead of the hub")
     ap.add_argument("--allow-unpinned", action="store_true",
                     help="fetch a checkpoint with no pin and print a pin block "
                          "to add to model-pins.json (still refuses to export)")
     args = ap.parse_args()
 
     repo = args.model.split("hf-hub:", 1)[-1]
-    cfg = fetch_config(repo, args.config_file)
-    spec = describe(cfg, args.config_file or f"hub: {repo}")
-
     if args.config_only:
+        cfg, source = config_only(args, repo)
+        describe(cfg, source)
         print("\n(config only — pass no --config-only to export)")
         return
-    export(args, spec)
+    if args.config_file:
+        sys.exit("ABORT: --config-file goes with --config-only. An export reads "
+                 "the config it has verified against the pin, and no other.")
+    export(args)
 
 
 # Guarded so that an import (a test, a linter, a quick look in a REPL) only

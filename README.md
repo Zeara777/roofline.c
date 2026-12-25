@@ -411,8 +411,14 @@ flags it.
 ## The image-encoder path
 
 `tools/export_vit_gguf.py` exports an open_clip ViT to GGUF plus reference
-activations. `--config-only` needs no torch and answers the architecture
-question straight from the hub:
+activations. It hashes the config and the weights against `tools/model-pins.json`
+first, and then reads those two local files and nothing else: open_clip gets a
+directory that holds only them, the network is refused from that point on, and
+every exported tensor is compared with the verified file before anything is
+written. (Given the repo name, open_clip asks the hub for `main` again, which
+is how a checked revision and a loaded one can differ.) `--config-only` needs
+no torch and answers the architecture question from the hub, at the pinned
+revision and with the config's hash checked:
 
 ```
 $ .venv/bin/python tools/export_vit_gguf.py --config-only
