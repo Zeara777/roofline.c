@@ -204,6 +204,9 @@ static void gemm_bt(float *C, const float *A, const float *B, const float *bias,
 void tc_gemm(float *C, const float *A, const float *B,
              int M, int N, int K, bool b_transposed, tc_pool_t *pool)
 {
+    /* Refused before any of them is cast: (size_t)-1 is SIZE_MAX, so a negative
+     * M or K is a loop or a stride across the address space (gemm.h). */
+    if (M < 0 || N < 0 || K < 0) return;
     if (!b_transposed) {
         /* The untransposed case has one call site, the [1,d_out] projection —
          * ~0.001% of an encode. Optimizing it would be unmeasured complexity. */
@@ -216,6 +219,7 @@ void tc_gemm(float *C, const float *A, const float *B,
 void tc_linear(float *y, const float *x, const float *W, const float *bias,
                int M, int N, int K, tc_pool_t *pool)
 {
+    if (M < 0 || N < 0 || K < 0) return;
     gemm_bt(y, x, W, bias, M, N, K, pool);
 }
 
@@ -608,6 +612,7 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
 void tc_gemm(float *C, const float *A, const float *B,
              int M, int N, int K, bool b_transposed, tc_pool_t *pool)
 {
+    if (M < 0 || N < 0 || K < 0) return;
     (void)pool;
     tc_ref_gemm(C, A, B, M, N, K, b_transposed);
 }
@@ -615,6 +620,8 @@ void tc_gemm(float *C, const float *A, const float *B,
 void tc_linear(float *y, const float *x, const float *W, const float *bias,
                int M, int N, int K, tc_pool_t *pool)
 {
+    /* Not left to tc_gemm: the bias loop below casts M and N itself. */
+    if (M < 0 || N < 0 || K < 0) return;
     tc_gemm(y, x, W, M, N, K, true, pool);
     if (bias != NULL)
         for (size_t m = 0; m < (size_t)M; m++) {

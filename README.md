@@ -206,7 +206,7 @@ refused before it is cast to an index: the call reads and writes nothing.
 independent accumulators so the FMA pipes run at throughput rather than
 latency, and a B-panel-outer loop order that streams the 16 MiB weight matrix
 from memory once instead of 65 times. Gated against `tc_ref_gemm` in
-`test_gemm` (158 checks: every tile/tail path, golden vectors, bit-stable
+`test_gemm` (226 checks: every refused negative dimension, every tile/tail path, golden vectors, bit-stable
 reruns, and the same bits on pools of 2, 3 and 8 threads), tolerances ~10x the
 measured reassociation error. The reduction order of each output element is a
 fixed function of (M, N, K), so threading partitions 4-column panels of C,

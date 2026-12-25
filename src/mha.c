@@ -2,6 +2,7 @@
 
 #include "ops.h"
 
+#include <limits.h>
 #include <math.h>
 
 /* Query rows softmaxed together. Four is what the register file allows at both
@@ -329,9 +330,17 @@ void tc_mha(float *out, const float *q, const float *k, const float *v,
     j.Ds = (size_t)n_head * j.hd;
     j.groups_per_head = (j.T + STRIP * STRIPS_PER_CHUNK - 1) / (STRIP * STRIPS_PER_CHUNK);
     j.scale = 1.0f / sqrtf((float)head_dim);
+    /* The pool counts chunks in an int. n_head * T/32 passes INT_MAX only for
+     * shapes no machine holds, but a truncated count would skip work and say
+     * nothing, so such a shape goes to the definition, which counts in size_t. */
+    const size_t n_chunks = (size_t)n_head * j.groups_per_head;
+    if (n_chunks > INT_MAX) {
+        tc_ref_mha(out, q, k, v, T, n_head, head_dim, scratch);
+        return;
+    }
     /* One body, pool or no pool: with NULL the chunks run in order on the
      * caller, head-major — the loop order this kernel had before threading. */
-    tc_pool_run(pool, mha_chunk, &j, (int)((size_t)n_head * j.groups_per_head));
+    tc_pool_run(pool, mha_chunk, &j, (int)n_chunks);
 }
 
 #else /* no kernel written for this ISA yet — see mha.h */

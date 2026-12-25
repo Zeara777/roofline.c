@@ -26,6 +26,7 @@
 #include "ops.h"
 #include "pool.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -216,6 +217,36 @@ int main(void)
             tc_gemm(c, a, b, 0, 4, 2, true, POOLS[pi]);
             tc_gemm(c, a, b, 3, 0, 2, true, POOLS[pi]);
             for (int i = 0; i < 12; i++) CHECK(c[i] == 7.0f);
+        }
+    }
+
+    /* ---- negative dimensions are refused: nothing read, nothing written ----
+     * The inputs are NULL, so a call that reads one faults here; the output is
+     * poisoned. Every sign pattern, both layouts, with and without a bias, no
+     * pool and every pool. */
+    {
+        static const struct { int M, N, K; } bad[] = {
+            { -1, 4, 8 }, { 4, -1, 8 }, { 4, 4, -1 }, { -1, -1, 8 },
+            { -1, 4, -1 }, { 4, -1, -1 }, { -1, -1, -1 }, { -4, 8, 16 },
+            { 8, -4, 16 }, { 5, 5, -16 }, { 0, 4, -1 }, { 4, 0, -1 },
+            { -1, 4, 0 }, { 4, -1, 0 }, { INT_MIN, 4, 8 }, { 4, INT_MIN, 8 },
+            { 4, 4, INT_MIN },
+        };
+        float c[64], bias[8];
+        fill(bias, 8);
+        for (int i = 0; i < 64; i++) c[i] = 7.0f;
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            const int M = bad[i].M, N = bad[i].N, K = bad[i].K;
+            for (int pi = -1; pi < N_POOLS; pi++) {
+                tc_pool_t *p = pi < 0 ? NULL : POOLS[pi];
+                tc_gemm(c, NULL, NULL, M, N, K, true, p);
+                tc_gemm(c, NULL, NULL, M, N, K, false, p);
+                tc_linear(c, NULL, NULL, NULL, M, N, K, p);
+                tc_linear(c, NULL, NULL, bias, M, N, K, p);
+                int touched = 0;
+                for (int e = 0; e < 64; e++) touched += c[e] != 7.0f;
+                CHECK(touched == 0);
+            }
         }
     }
 

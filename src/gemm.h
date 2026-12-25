@@ -30,6 +30,8 @@
  * Only the b_transposed case — the nn.Linear layout, and every hot matmul in
  * the ViT — is optimized; the other delegates to the reference (its one call
  * site is the [1,d_out] projection, ~0.001% of an encode), pool or no pool.
+ * A negative dimension is refused, here and in tc_linear: the call returns
+ * having read and written nothing.
  * `pool` may be NULL: the kernel then runs on the caller. */
 void tc_gemm(float *C, const float *A, const float *B,
              int M, int N, int K, bool b_transposed, tc_pool_t *pool);
