@@ -21,8 +21,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
-    the bits unchanged (encode 2.24 s → 0.52 s); Q8_0 / Q4_K kernels that read
-    the blocks in place, gated against their own reference
+    the bits unchanged (encode 2.24 s → 0.52 s); Q8_0 / Q4_K / Q6_K kernels that
+    read the blocks in place, gated against their own reference
 03  Metal backend
 04  serving layer — paged KV cache, continuous batching, streaming HTTP
 05  training in C — every backward pass derived by hand   (companion binary)
@@ -239,17 +239,18 @@ rather than assuming.
 
 **`tc_linear_q`** (in `gemm.c`) — the stage's actual point: a linear whose
 weights stay in the blocks the file stores, so a Q8_0 matrix occupies 8.5 bits
-a weight in memory and a Q4_K one 4.5, and each is read at that size. Each
+a weight in memory, a Q6_K one 6.56 and a Q4_K one 4.5, and each is read at that size. Each
 chunk decodes only what it is about to use. For a GEMV (an LM's decode, M < 4)
 every weight is decoded in registers and consumed by the FMA that needs it; for
 M ≥ 4 a 4-row panel is decoded once into a per-thread L1 scratch and swept
 against every row of x by `tc_gemm`'s own tile. A Q4_K weight is decoded as
 one `fma(q, d·sc, −dmin·m)`: `d·sc·q` is exact, so that rounds once, where the
-reference's subtraction does. Because every decoded weight is exact and both
+reference's subtraction does; a Q6_K weight is `(d·sc)·q` and does not round.
+Because every decoded weight is exact and both
 paths add in the fp32 kernel's order, the result is the same bits as
 `tc_linear` on the dequantized matrix — gated with `memcmp`, beside the real
 gate against `tc_ref_linear_q` (6e-6 of Σ|x·w| against a measured 4.8e-7 for
-Q8_0, 4.6e-7 for Q4_K, 3.4e-7 on real Llama blocks) and the usual `memcmp`
+Q8_0, 4.6e-7 for Q4_K, 4.4e-7 for Q6_K, 3.4e-7 on real Llama blocks) and the usual `memcmp`
 across pools of 1, 2, 3, 4 and 8 threads.
 
 ```
@@ -284,6 +285,8 @@ activations Q4_K buys *capacity*, not decode speed, on this M1: for an 8B model
 bandwidth roof. The known way past it is integer dot products against
 activations quantized per block — what llama.cpp does — which changes the op
 and would need its own accuracy gate; it is listed in Next rather than done.
+`tc-flops` prints the same lines for Q6_K, on a 64 MiB [20480,4096] matrix; that
+kernel is newer than the quiet runs above, so it has no number here yet.
 
 **`pool.c`** — the threading layer: workers that run one job at a time, split
 into chunks any thread may claim from an atomic counter. Claimed, not assigned,
@@ -533,8 +536,10 @@ round-trips the format through two independent implementations.
       against it and bit-identical to the fp32 kernel on the decoded weights;
       GEMM at the fp32 rate, Q8_0 GEMV at 84% of the bandwidth roof, Q4_K GEMV
       decode-bound at 37%; Q4_K reading checked on real Llama superblocks
-- [ ] Q6_K: the other type in a Q4_K_M file (attn_v, ffn_down, output) has no
-      kernel and is refused by name
+- [x] Q6_K: the other type in a Q4_K_M file (attn_v, ffn_down, output) — the
+      same definition, kernel and gates, its reading checked on real Llama
+      superblocks; every weight type in such a file now has a kernel
+- [ ] Q6_K's `tc-flops` lines on a quiet machine
 - [ ] Q4_K GEMV past its decode: integer dot products against per-block
       quantized activations — a different op, with its own accuracy gate
 - [ ] Wire `tc_linear_q` into a forward (a quantized ViT export, or the LM path)

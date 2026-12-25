@@ -186,12 +186,13 @@ static double cpu_now(void)
  * ridge (ARCHITECTURE.md §3):
  *
  *   GEMV, [1,4096] x [14336,4096]^T — one decode step of an 8B Llama's
- *   ffn_up (Q4_K: [28672,4096], gate and up together). Every weight is read
- *   once and used once: 2 flops per weight, so ~1.9 flops per byte of Q8_0
- *   and ~3.6 of Q4_K, both left of the ridge. The number that matters is
- *   bytes of WEIGHT per second against the measured read bandwidth; GFLOP/s
- *   is printed for completeness. Either matrix is ~64 MiB, several times
- *   every cache, so each run streams it from DRAM.
+ *   ffn_up (Q4_K: [28672,4096], gate and up together; Q6_K: [20480,4096], no
+ *   layer's shape, only its size). Every weight is read once and used once: 2
+ *   flops per weight, so ~1.9 flops per byte of Q8_0, ~3.6 of Q4_K and ~2.4
+ *   of Q6_K, all left of the ridge. The number that matters is bytes of
+ *   WEIGHT per second against the measured read bandwidth; GFLOP/s is printed
+ *   for completeness. Each matrix is ~64 MiB, several times every cache, so
+ *   each run streams it from DRAM.
  *
  *   GEMM, [257,1024] x [4096,1024]^T — the ViT's ffn_up, the shape tc_gemm is
  *   measured on. Compute-bound; the decode is 1/257 of the work, so it should
@@ -232,6 +233,18 @@ static void fill_q4_k_blocks(unsigned char *W, size_t nblocks)
     }
 }
 
+/* Q6_K superblocks: d small and positive, every code and scale byte varied. */
+static void fill_q6_k_blocks(unsigned char *W, size_t nblocks)
+{
+    for (size_t b = 0; b < nblocks; b++) {
+        unsigned char *blk = W + b * 210;
+        const uint16_t d16 = (uint16_t)(0x0800u + (b % 89u));     /* ~2^-13 */
+        for (size_t j = 0; j < 208; j++)
+            blk[j] = (unsigned char)((b * 131u + j * 29u) % 251u);
+        memcpy(blk + 208, &d16, 2);
+    }
+}
+
 typedef struct { double gflops, wall, ratio; int runs; } qrun_t;
 
 static qrun_t time_linear_q(float *y, const float *x, const unsigned char *W,
@@ -261,10 +274,11 @@ static qrun_t time_linear_q(float *y, const float *x, const unsigned char *W,
 static void quant_lines(ggml_type_t wt, double one, double allc, double bw,
                         int ncpu, tc_pool_t *pool, double gemm1, double gemmn)
 {
-    /* GEMV: ~64 MiB of weights either way, several times every cache — so
-     * Q4_K's matrix has twice the rows (an 8B Llama's ffn_gate and ffn_up
-     * together). GFLOP/s and GB/s do not depend on N. */
-    const int GK = 4096, GN = wt == GGML_TYPE_Q4_K ? 28672 : 14336;
+    /* GEMV: ~64 MiB of weights whatever the type, several times every cache —
+     * so Q4_K's matrix has twice the rows (an 8B Llama's ffn_gate and ffn_up
+     * together) and Q6_K's 1.4x. GFLOP/s and GB/s do not depend on N. */
+    const int GK = 4096, GN = wt == GGML_TYPE_Q4_K ? 28672
+                            : wt == GGML_TYPE_Q6_K ? 20480 : 14336;
     const int MM = 257, MN = 4096, MK = 1024;      /* GEMM */
     const size_t rb_g = tc_quant_row_bytes(wt, GK), rb_m = tc_quant_row_bytes(wt, MK);
     const size_t wg = (size_t)GN * rb_g, wm = (size_t)MN * rb_m;
@@ -283,9 +297,12 @@ static void quant_lines(ggml_type_t wt, double one, double allc, double bw,
     if (wt == GGML_TYPE_Q8_0) {
         fill_q8_0_blocks(Wg, wg / 34);
         fill_q8_0_blocks(Wm, wm / 34);
-    } else {
+    } else if (wt == GGML_TYPE_Q4_K) {
         fill_q4_k_blocks(Wg, wg / 144);
         fill_q4_k_blocks(Wm, wm / 144);
+    } else {
+        fill_q6_k_blocks(Wg, wg / 210);
+        fill_q6_k_blocks(Wm, wm / 210);
     }
     for (size_t i = 0; i < (size_t)GK; i++) xg[i] = (float)((i % 17) + 1) * 0.01f;
     for (size_t i = 0; i < (size_t)MM * (size_t)MK; i++) xm[i] = (float)((i % 17) + 1) * 0.01f;
@@ -742,6 +759,7 @@ int main(int argc, char **argv)
         /* ---- quantized weights, then the fp32 GEMV they are measured against */
         quant_lines(GGML_TYPE_Q8_0, one, allc, bw, ncpu, pool, bestf, bestp_all);
         quant_lines(GGML_TYPE_Q4_K, one, allc, bw, ncpu, pool, bestf, bestp_all);
+        quant_lines(GGML_TYPE_Q6_K, one, allc, bw, ncpu, pool, bestf, bestp_all);
         fp32_gemv_line(bw, pool, ncpu);
         if (pool != NULL) tc_pool_destroy(pool);
     }

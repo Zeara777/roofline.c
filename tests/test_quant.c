@@ -212,11 +212,11 @@ static void fill_blocks(unsigned char *W, ggml_type_t wt, int N, int K)
 
 /* MEASURED on arm64: worst |d| / sum|x*w| of tc_linear_q against the
  * reference = 4.8e-7 over the Q8_0 shapes below (worst |d| 0.18, K = 4096)
- * and 1.1e-7 over its scale edges; Q4_K 4.6e-7 and 1.3e-7; on real Q4_K
- * blocks 3.4e-7 and 3.1e-7. The same at -O2 and under ASAN at -O1 — the
+ * and 1.1e-7 over its scale edges; Q4_K 4.6e-7 and 1.3e-7; Q6_K 4.4e-7 and
+ * 7.6e-8; on real Q4_K blocks 3.4e-7 and 3.1e-7, real Q6_K 2.6e-7. The same at -O2 and under ASAN at -O1 — the
  * kernel's order is fixed by intrinsics, and the reference's fusion choice
  * is small beside the lane split. The tolerance is ~10x (12-13x of the
- * worst; one tolerance for both formats, since the error is the order's,
+ * worst; one tolerance for every format, since the error is the order's,
  * not the format's). */
 #define TOL_KERNEL 6e-6
 
@@ -822,6 +822,29 @@ static void section_q6_k_shapes(void)
     CHECK(!tc_dequant(wf, W, 288, GGML_TYPE_Q6_K));
 }
 
+/* The Q6_K scale edges through both kernel paths, as for Q4_K. */
+static void section_q6_k_kernel_edges(tally_t *t, size_t *structural_bad)
+{
+    signed char q[256];
+    for (int j = 0; j < 256; j++) q[j] = (signed char)((j * 11) % 64 - 32);
+    enum { N = 5, K = 512 };
+    for (size_t c = 0; c < N_Q6_EDGE_D; c++)
+        for (int M = 1; M <= 5; M += 4) {                  /* GEMV, then panel */
+            unsigned char W[N * 2 * 210];
+            for (int b = 0; b < N * 2; b++)
+                put_q6_k_block(W + b * 210, Q6_EDGE_D[c], Q6_EDGE_SC, q);
+            float x[5 * K], wf[N * K], yr[5 * N], yk[5 * N], yd[5 * N], scr[4 * K];
+            fill(x, (size_t)M * K);
+            CHECK(tc_ref_linear_q(yr, x, W, GGML_TYPE_Q6_K, NULL, M, N, K));
+            CHECK(tc_linear_q(yk, x, W, GGML_TYPE_Q6_K, NULL, M, N, K, scr, NULL));
+            CHECK(tc_dequant(wf, W, (size_t)N * K, GGML_TYPE_Q6_K));
+            tally(t, yk, yr, x, wf, NULL, M, N, K);
+            tc_linear(yd, x, wf, NULL, M, N, K, NULL);
+            for (int e = 0; e < M * N; e++)
+                if (isfinite(yd[e]) && memcmp(&yk[e], &yd[e], 4) != 0) (*structural_bad)++;
+        }
+}
+
 /* ---- real data: Q4_K and Q6_K tensors from a real GGUF ------------------------------
  *
  * Opt-in, because the file is gigabytes and not in the repository:
@@ -969,15 +992,13 @@ static void real_tensor(const gguf_t *g, const char *name, int rows, ggml_type_t
             CHECK(tc_ref_linear_q(y2, xp, t->data, wt, NULL, mm, N, K));
             tally(&tk, y1, y2, xp, wf, NULL, mm, N, K);
             tc_linear(y3, xp, wf, NULL, mm, N, K, NULL);
-            /* Q6_K runs the definition until it has a kernel: not this order */
-            if (wt != GGML_TYPE_Q6_K &&
-                memcmp(y1, y3, (size_t)mm * (size_t)N * 4) != 0) sbad++;
+            if (memcmp(y1, y3, (size_t)mm * (size_t)N * 4) != 0) sbad++;
         }
         CHECK(tk.worst_rel <= TOL_KERNEL && tk.nonfinite_bad == 0);
         CHECK(sbad == 0);
         printf("        tc_linear_q (GEMV and panel, 8 threads) vs ref: |d|/sum|xw| %.2g"
                "  [tol %.0g]; = tc_linear(dequant) %s\n",
-               tk.worst_rel, TOL_KERNEL, sbad ? "NO" : wt == GGML_TYPE_Q6_K ? "not owed yet" : "bit for bit");
+               tk.worst_rel, TOL_KERNEL, sbad ? "NO" : "bit for bit");
     }
     arena_release(&A, mark);
 }
@@ -1418,6 +1439,17 @@ int main(void)
     section_q4_k_kernel_edges(&tk4, &sbad4);
     report("Q4_K kernel, scale edges", &tk4, TOL_KERNEL);
     CHECK(sbad4 == 0);
+
+    /* the same shapes as Q4_K: both are 256-weight superblocks */
+    seed_rng();
+    section_kernel(GGML_TYPE_Q6_K, "Q6_K", KSHAPES_Q4_K,
+                   sizeof KSHAPES_Q4_K / sizeof KSHAPES_Q4_K[0]);
+    seed_rng();
+    tally_t tk6 = { 0, 0, 0, 0.0, 0.0, 0 };
+    size_t sbad6 = 0;
+    section_q6_k_kernel_edges(&tk6, &sbad6);
+    report("Q6_K kernel, scale edges", &tk6, TOL_KERNEL);
+    CHECK(sbad6 == 0);
 
     section_real_file();
     for (int i = 0; i < N_POOLS; i++) tc_pool_destroy(POOLS[i]);

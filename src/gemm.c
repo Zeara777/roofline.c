@@ -230,19 +230,20 @@ void tc_linear(float *y, const float *x, const float *W, const float *bias,
  * would have written to memory — which is what lets these functions follow
  * tile_4x4 and dot_k's accumulation order and land on their bits. */
 
-/* The f16 scale, by the hardware conversion. Exact for every finite value and
+/* An f16 scale, by the hardware conversion. Exact for every finite value and
  * infinity, as tc_f16_to_f32 is; a NaN stays a NaN (quieted, where the
  * software path keeps a signaling payload — no result here depends on one). */
-static inline float32x4_t q8_0_scale(const unsigned char *blk)
+static inline float32x4_t f16_scale(const unsigned char *p)
 {
     uint16_t h;
-    memcpy(&h, blk, sizeof h);
+    memcpy(&h, p, sizeof h);
     return vdupq_laneq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
 }
 
-/* Sixteen weights of one block: qs[0..15] -> w0 (0..3) .. w3 (12..15). */
-#define Q8_DECODE16(qs, d, w0, w1, w2, w3) do {                               \
-        const int8x16_t q_ = vld1q_s8(qs);                                    \
+/* Sixteen int8 codes times one scale -> w0 (0..3) .. w3 (12..15). Q8_0's half
+ * block and Q6_K's sub-block are both this. */
+#define S8_DECODE16(q, d, w0, w1, w2, w3) do {                                \
+        const int8x16_t q_ = (q);                                             \
         const int16x8_t lo_ = vmovl_s8(vget_low_s8(q_));                      \
         const int16x8_t hi_ = vmovl_high_s8(q_);                              \
         w0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_))), d);      \
@@ -256,14 +257,14 @@ static void q8_0_decode_row(float *dst, const unsigned char *row, size_t K)
 {
     for (size_t b = 0; b < K / 32; b++) {
         const unsigned char *blk = row + b * 34;
-        const float32x4_t d = q8_0_scale(blk);
+        const float32x4_t d = f16_scale(blk);
         const int8_t *qs = (const int8_t *)(blk + 2);
         float *o = dst + b * 32;
         float32x4_t w0, w1, w2, w3;
-        Q8_DECODE16(qs, d, w0, w1, w2, w3);
+        S8_DECODE16(vld1q_s8(qs), d, w0, w1, w2, w3);
         vst1q_f32(o, w0);      vst1q_f32(o + 4, w1);
         vst1q_f32(o + 8, w2);  vst1q_f32(o + 12, w3);
-        Q8_DECODE16(qs + 16, d, w0, w1, w2, w3);
+        S8_DECODE16(vld1q_s8(qs + 16), d, w0, w1, w2, w3);
         vst1q_f32(o + 16, w0); vst1q_f32(o + 20, w1);
         vst1q_f32(o + 24, w2); vst1q_f32(o + 28, w3);
     }
@@ -278,16 +279,16 @@ static float q8_0_dot(const float *a, const unsigned char *row, size_t K)
     float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
     for (size_t b = 0; b < K / 32; b++) {
         const unsigned char *blk = row + b * 34;
-        const float32x4_t d = q8_0_scale(blk);
+        const float32x4_t d = f16_scale(blk);
         const int8_t *qs = (const int8_t *)(blk + 2);
         const float *ak = a + b * 32;
         float32x4_t w0, w1, w2, w3;
-        Q8_DECODE16(qs, d, w0, w1, w2, w3);
+        S8_DECODE16(vld1q_s8(qs), d, w0, w1, w2, w3);
         s0 = vfmaq_f32(s0, vld1q_f32(ak),      w0);
         s1 = vfmaq_f32(s1, vld1q_f32(ak + 4),  w1);
         s2 = vfmaq_f32(s2, vld1q_f32(ak + 8),  w2);
         s3 = vfmaq_f32(s3, vld1q_f32(ak + 12), w3);
-        Q8_DECODE16(qs + 16, d, w0, w1, w2, w3);
+        S8_DECODE16(vld1q_s8(qs + 16), d, w0, w1, w2, w3);
         s0 = vfmaq_f32(s0, vld1q_f32(ak + 16), w0);
         s1 = vfmaq_f32(s1, vld1q_f32(ak + 20), w1);
         s2 = vfmaq_f32(s2, vld1q_f32(ak + 24), w2);
@@ -404,6 +405,81 @@ static float q4_k_dot(const float *a, const unsigned char *row, size_t K)
     return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
 }
 
+/* Q6_K: 210-byte superblocks (layout in quant.h), sixteen sub-blocks of 16
+ * weights that share d1 = d*sc. The 6-bit codes are put back together 16
+ * lanes at a time: `v0` and `v1` hold bytes of ql, `t` the bytes of qh over
+ * the same lanes, and shifting t by 2p leaves part p's top bits at
+ * the bottom. With the 32 taken off the codes are int8 and the rest is Q8_0's
+ * decode; (d*sc)*q is exact, so these are the reference's weights. */
+
+/* The eight sub-blocks of one half, in weight order, as int8 codes. */
+static inline void q6_k_codes(const unsigned char *ql, const unsigned char *qh, int8x16_t q[8])
+{
+    const uint8x16_t low4 = vdupq_n_u8(0x0F), top2 = vdupq_n_u8(0x30);
+    const int8x16_t bias = vdupq_n_s8(32);
+    for (int half = 0; half < 2; half++) {               /* lanes 0-15, 16-31 */
+        const uint8x16_t t  = vld1q_u8(qh + 16 * half);
+        const uint8x16_t v0 = vld1q_u8(ql + 16 * half);           /* parts 0, 2 */
+        const uint8x16_t v1 = vld1q_u8(ql + 32 + 16 * half);      /* parts 1, 3 */
+        const uint8x16_t p0 = vorrq_u8(vandq_u8(v0, low4), vandq_u8(vshlq_n_u8(t, 4), top2));
+        const uint8x16_t p1 = vorrq_u8(vandq_u8(v1, low4), vandq_u8(vshlq_n_u8(t, 2), top2));
+        const uint8x16_t p2 = vorrq_u8(vshrq_n_u8(v0, 4), vandq_u8(t, top2));
+        const uint8x16_t p3 = vorrq_u8(vshrq_n_u8(v1, 4), vandq_u8(vshrq_n_u8(t, 2), top2));
+        q[half + 0] = vsubq_s8(vreinterpretq_s8_u8(p0), bias);
+        q[half + 2] = vsubq_s8(vreinterpretq_s8_u8(p1), bias);
+        q[half + 4] = vsubq_s8(vreinterpretq_s8_u8(p2), bias);
+        q[half + 6] = vsubq_s8(vreinterpretq_s8_u8(p3), bias);
+    }
+}
+
+static void q6_k_decode_row(float *dst, const unsigned char *row, size_t K)
+{
+    for (size_t b = 0; b < K / 256; b++) {
+        const unsigned char *blk = row + b * 210;
+        const int8_t *sc = (const int8_t *)(blk + 192);
+        const float32x4_t d = f16_scale(blk + 208);
+        float *o = dst + b * 256;
+        for (size_t h = 0; h < 2; h++) {
+            int8x16_t q[8];
+            q6_k_codes(blk + 64 * h, blk + 128 + 32 * h, q);
+            for (size_t s = 0; s < 8; s++, o += 16) {
+                const float32x4_t d1 = vmulq_n_f32(d, (float)sc[8 * h + s]);
+                float32x4_t w0, w1, w2, w3;
+                S8_DECODE16(q[s], d1, w0, w1, w2, w3);
+                vst1q_f32(o, w0);     vst1q_f32(o + 4, w1);
+                vst1q_f32(o + 8, w2); vst1q_f32(o + 12, w3);
+            }
+        }
+    }
+}
+
+/* x . w for one Q6_K row, decoded in registers. A sub-block is 16 weights,
+ * which is one step of dot_k's four accumulators. */
+static float q6_k_dot(const float *a, const unsigned char *row, size_t K)
+{
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    for (size_t b = 0; b < K / 256; b++) {
+        const unsigned char *blk = row + b * 210;
+        const int8_t *sc = (const int8_t *)(blk + 192);
+        const float32x4_t d = f16_scale(blk + 208);
+        const float *ak = a + b * 256;
+        for (size_t h = 0; h < 2; h++) {
+            int8x16_t q[8];
+            q6_k_codes(blk + 64 * h, blk + 128 + 32 * h, q);
+            for (size_t s = 0; s < 8; s++, ak += 16) {
+                const float32x4_t d1 = vmulq_n_f32(d, (float)sc[8 * h + s]);
+                float32x4_t w0, w1, w2, w3;
+                S8_DECODE16(q[s], d1, w0, w1, w2, w3);
+                s0 = vfmaq_f32(s0, vld1q_f32(ak),      w0);
+                s1 = vfmaq_f32(s1, vld1q_f32(ak + 4),  w1);
+                s2 = vfmaq_f32(s2, vld1q_f32(ak + 8),  w2);
+                s3 = vfmaq_f32(s3, vld1q_f32(ak + 12), w3);
+            }
+        }
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+
 typedef void  (*q_decode_fn)(float *dst, const unsigned char *row, size_t K);
 typedef float (*q_dot_fn)(const float *a, const unsigned char *row, size_t K);
 
@@ -502,12 +578,11 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
         return false;
     if (done || M == 0 || N == 0) return true;
-    /* Q6_K has a definition and no NEON kernel yet: run the definition. */
-    if (wt == GGML_TYPE_Q6_K) return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
     qlin_job_t j;
     switch (wt) {
     case GGML_TYPE_Q8_0: j.decode_row = q8_0_decode_row; j.dot = q8_0_dot; break;
     case GGML_TYPE_Q4_K: j.decode_row = q4_k_decode_row; j.dot = q4_k_dot; break;
+    case GGML_TYPE_Q6_K: j.decode_row = q6_k_decode_row; j.dot = q6_k_dot; break;
     default:             return false;    /* unreachable: the prologue refused it */
     }
     j.y = y; j.x = x; j.bias = bias;
