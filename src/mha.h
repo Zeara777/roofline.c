@@ -26,6 +26,8 @@
  * function with tc_pool_size(pool), which returns the same value on every ISA
  * so that a scratch budget is not an ISA-dependent quantity.
  *
+ * NEON (mha.c) and AVX2 + FMA (mha_avx2.h) have written kernels.
+ *
  * On an ISA without a written kernel this delegates to the reference, for the
  * reason gemm.h gives: an unmeasured "portable optimized" path is a claim, and
  * this repository ships measurements.

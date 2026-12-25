@@ -29,10 +29,19 @@ size_t tc_mha_scratch_floats(int T, int n_threads)
     return (size_t)STRIP * (size_t)T * (size_t)n_threads;
 }
 
-#if defined(__ARM_NEON)
+/* As gemm.c: each ISA supplies the phases' primitives, and the strips and
+ * chunks below them are one body. NEON's are here; AVX2's in mha_avx2.h. */
+#if defined(__ARM_NEON) || (defined(__AVX2__) && defined(__FMA__))
+
+#if !defined(__ARM_NEON)
+#include "mha_avx2.h"
+#else
 
 #include <arm_neon.h>
 #include <stddef.h>
+
+/* Key positions per scores tile. */
+#define TILE_KEYS 4
 
 /* Dot product of two contiguous head_dim-vectors — the edge kernel, for the
  * query rows and key positions a 4x4 tile does not cover. Four accumulators so
@@ -117,6 +126,15 @@ static void score_tile(float *S, size_t lds,
     S[2 * lds + 2] = r22 * scale; S[2 * lds + 3] = r23 * scale;
     S[3 * lds + 0] = r30 * scale; S[3 * lds + 1] = r31 * scale;
     S[3 * lds + 2] = r32 * scale; S[3 * lds + 3] = r33 * scale;
+}
+
+/* A strip against the TILE_KEYS keys from k on, Ds apart: what a chunk calls. */
+static inline void score_keys(float *S, size_t lds,
+                              const float *q0, const float *q1,
+                              const float *q2, const float *q3,
+                              const float *k, size_t Ds, size_t hd, float scale)
+{
+    score_tile(S, lds, q0, q1, q2, q3, k, k + Ds, k + 2 * Ds, k + 3 * Ds, hd, scale);
 }
 
 /* Phase 2, in place over row[0..T): max-subtract, exp, normalize.
@@ -222,6 +240,26 @@ static void accum_v_4(float *o0, float *o1, float *o2, float *o3,
     }
 }
 
+/* Phase 3 for one output row. */
+static void accum_v_1(float *o, const float *w, const float *vh,
+                      size_t Ds, size_t hd, size_t T)
+{
+    size_t d = 0;
+    for (; d + 4 <= hd; d += 4) {
+        float32x4_t a = vdupq_n_f32(0.0f);
+        for (size_t s = 0; s < T; s++)
+            a = vfmaq_n_f32(a, vld1q_f32(vh + s * Ds + d), w[s]);
+        vst1q_f32(o + d, a);
+    }
+    for (; d < hd; d++) {
+        float a = 0.0f;
+        for (size_t s = 0; s < T; s++) a += w[s] * vh[s * Ds + d];
+        o[d] = a;
+    }
+}
+
+#endif /* __ARM_NEON */
+
 /* One query row, start to finish: the path for the rows a strip does not cover
  * (T % STRIP of them, and all of T when T < STRIP). Vectorized but untiled —
  * there is no second row to share a key or value load with. */
@@ -232,19 +270,7 @@ static void mha_row(float *o, const float *qh, const float *kh, const float *vh,
         scr[s] = dot_hd(qh, kh + s * Ds, hd) * scale;
 
     softmax_row(scr, T);
-
-    size_t d = 0;
-    for (; d + 4 <= hd; d += 4) {
-        float32x4_t a = vdupq_n_f32(0.0f);
-        for (size_t s = 0; s < T; s++)
-            a = vfmaq_n_f32(a, vld1q_f32(vh + s * Ds + d), scr[s]);
-        vst1q_f32(o + d, a);
-    }
-    for (; d < hd; d++) {
-        float a = 0.0f;
-        for (size_t s = 0; s < T; s++) a += scr[s] * vh[s * Ds + d];
-        o[d] = a;
-    }
+    accum_v_1(o, scr, vh, Ds, hd, T);
 }
 
 typedef struct {
@@ -288,10 +314,8 @@ static void mha_chunk(void *ctx, int chunk, int tid)
                     *q2 = qh + (t0 + 2) * Ds, *q3 = qh + (t0 + 3) * Ds;
 
         size_t s = 0;
-        for (; s + 4 <= Ts; s += 4)
-            score_tile(scratch + s, Ts, q0, q1, q2, q3,
-                       kh + (s + 0) * Ds, kh + (s + 1) * Ds,
-                       kh + (s + 2) * Ds, kh + (s + 3) * Ds, hd, scale);
+        for (; s + TILE_KEYS <= Ts; s += TILE_KEYS)
+            score_keys(scratch + s, Ts, q0, q1, q2, q3, kh + s * Ds, Ds, hd, scale);
         for (; s < Ts; s++) {
             const float *kp = kh + s * Ds;
             w0[s] = dot_hd(q0, kp, hd) * scale;
@@ -352,4 +376,4 @@ void tc_mha(float *out, const float *q, const float *k, const float *v,
     tc_ref_mha(out, q, k, v, T, n_head, head_dim, scratch);
 }
 
-#endif /* __ARM_NEON */
+#endif /* an ISA with a kernel */
