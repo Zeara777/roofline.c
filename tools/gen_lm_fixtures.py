@@ -4,6 +4,7 @@
     .venv/bin/python tools/gen_lm_fixtures.py tokenizer
     .venv/bin/python tools/gen_lm_fixtures.py tokenizer-real MODEL.gguf
     .venv/bin/python tools/gen_lm_fixtures.py lm
+    .venv/bin/python tools/gen_lm_fixtures.py json
 
 No download and no network. `tokenizer` trains a tiny byte-level BPE vocabulary
 on the text below and writes tests/fixtures/tokenizer.gguf. `tokenizer-real`
@@ -28,6 +29,9 @@ rotation is checked against timm's, but the wiring of the block was written
 here, from the same reading of the architecture as the C code. It catches a
 kernel or indexing bug. It cannot catch a shared misreading of the format; only
 another engine running the same file could.
+
+`json` writes byte strings, most of them one small edit away from valid JSON,
+each with the verdict of Python's json module (json.gguf).
 """
 import argparse
 import mmap
@@ -513,17 +517,83 @@ def make_lm():
     print(f"wrote {out.path}  ({out.write() / 1024:.1f} KiB)")
 
 
+# ----------------------------------------------------------------------- json
+
+def json_ok(data):
+    """Is this exactly one JSON object, by Python's parser? Python accepts NaN and
+    Infinity, which RFC 8259 does not, and ignores whitespace after the end, which
+    the engine's acceptor does not."""
+    import json
+
+    def constant(name):
+        raise ValueError(name)
+    try:
+        text = data.decode("utf-8")
+        return (isinstance(json.loads(text, parse_constant=constant), dict)
+                and not text.endswith((" ", "\t", "\n", "\r")))
+    except (ValueError, RecursionError):
+        return False
+
+
+def make_json():
+    import json
+    rng = random.Random(SEED + 2)
+    strings = ["", "a", "caf\u00e9", "\u4e2d\U0001f600", 'q"\\/', "\n\t\b\f\r", "\u0000\u001f",
+               "\ud7ff\ue000\uffff\U00010000\U0010ffff", "\u0080\u07ff\u0800", "true"]
+    atoms = [0, -0.0, 7, -12, 1.5, -0.25, 1e30, 1e-7, 120, True, False, None]
+
+    def value(depth):
+        r = rng.random()
+        if depth > 4 or r < 0.35:
+            return rng.choice(atoms)
+        if r < 0.6:
+            return rng.choice(strings)
+        if r < 0.8:
+            return [value(depth + 1) for _ in range(rng.randint(0, 3))]
+        return {rng.choice(strings): value(depth + 1) for _ in range(rng.randint(0, 3))}
+
+    pieces = [b'"', b"\\", b"{", b"}", b"[", b"]", b",", b":", b" ", b"\n", b"0", b"1", b"-", b"+",
+              b".", b"e", b"E", b"t", b"\\u", b"\\u00e9", b"\\ud800", b"\\x", b"\x00", b"\x1f",
+              b"\x7f", b"\x80", b"\xc0\xaf", b"\xc3", b"\xed\xa0\x80", b"\xf4\x90\x80\x80",
+              b"\xe0\x80\x80", b"null", b"NaN", b"Infinity", b"\x0b", b"\xc2\xa0", b"01", b"1.", b"1e5",
+              b"1E+05", b"-0", b".5", b"''", b"//"]
+    cases = [b"", b"{", b"{}", b" {}", b"{} ", b"[]", b"0", b'"a"', b"{}{}", b"{},", b"\xef\xbb\xbf{}",
+             b'{"a":01}', b'{"a":-}', b'{"a":1.e5}', b'{"a":0e0}', b'{"a":-0.0E-00}', b'{"a":1,}',
+             b'{"a":[1,]}', b'{,}', b'{"a"}', b'{"a":}', b"{'a':1}", b'{"a":tru}', b'{"a":nulll}',
+             b'{"a":[}', b'{"a":{]}', b'{"a":1 2}', b'{"a":"\t"}', b'{"\\u12g4":1}', b'{"a":1,"a":2}']
+    for _ in range(4000):
+        d = {rng.choice(strings): value(1) for _ in range(rng.randint(0, 3))}
+        sep = rng.choice([(",", ":"), (", ", ": "), (" ,\n", "\t: ")])
+        b = json.dumps(d, ensure_ascii=rng.random() < 0.5, separators=sep).encode("utf-8")
+        for _ in range(rng.choice([0, 1, 1, 1, 2])):
+            at, cut = rng.randint(0, len(b)), rng.randint(0, 2)
+            b = b[:at] + (rng.choice(pieces) if rng.random() < 0.7 else b"") + b[at + cut:]
+        cases.append(b)
+    verdict = [int(json_ok(c)) for c in cases]
+    w = Writer(str(FIXTURES / "json.gguf"))
+    w.add_string("general.architecture", "tc-json-fixtures")
+    w.add_u32("fixtures.seed", SEED + 2)
+    w.add_bytes("json.text", b"".join(cases))
+    w.add_i32("json.text_off", np.cumsum([0] + [len(c) for c in cases]))
+    w.add_i32("json.valid", verdict)
+    print(f"wrote {w.path}  ({w.write() / 1024:.1f} KiB; {len(cases)} cases, "
+          f"{sum(verdict)} valid)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="what", required=True)
     sub.add_parser("tokenizer")
     sub.add_parser("tokenizer-real").add_argument("model")
     sub.add_parser("lm")
+    sub.add_parser("json")
     args = ap.parse_args()
     if args.what == "tokenizer":
         make_tokenizer()
     elif args.what == "lm":
         make_lm()
+    elif args.what == "json":
+        make_json()
     else:
         make_tokenizer_real(args.model)
 

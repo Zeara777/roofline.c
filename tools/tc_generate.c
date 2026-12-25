@@ -2,12 +2,16 @@
  *
  *   tc-generate model.gguf "a prompt" [--tokens=N] [--ctx=N] [--batch=N]
  *               [--threads=N] [--bos|--no-bos] [--special]
- *               [--temp=T [--top-p=P] [--seed=N]]
+ *               [--temp=T [--top-p=P] [--seed=N]] [--json]
  *
  * The text goes to stdout and everything about it to stderr, so the output can
  * be piped. The two phases are timed apart because they are limited by
  * different things: prefill runs many tokens per weight read and is bound by
  * compute; decode reads every weight for one token and is bound by memory.
+ *
+ * --json holds the output to one JSON object (json_mask.h). The object is
+ * always complete, within --tokens: near the limit, only tokens that still
+ * leave room to close it are allowed.
  *
  * The prompt is used as given. No chat template is applied: that belongs to the
  * caller. Control tokens spelled in the prompt are text unless --special is
@@ -22,6 +26,7 @@
 #include <time.h>
 
 #include "arena.h"
+#include "json_mask.h"
 #include "lm.h"
 #include "pool.h"
 #include "sampler.h"
@@ -87,6 +92,7 @@ static void usage(void)
             "  --temp=T         sampling temperature (default 0: greedy)\n"
             "  --top-p=P        keep the most likely tokens up to mass P (default 1)\n"
             "  --seed=N         of the random stream (default 0)\n"
+            "  --json           write exactly one JSON object\n"
             "  --special        read control tokens such as <|eot_id|> in PROMPT\n");
 }
 
@@ -95,7 +101,7 @@ int main(int argc, char **argv)
     const char *path = NULL, *prompt = NULL;
     int n_gen = 128, n_ctx = 0, batch = 256, threads = tc_pool_default_threads(), bos = -1, seed = 0;
     float temp = 0.0f, top_p = 1.0f;
-    bool special = false;
+    bool special = false, json = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         bool bad = false;
@@ -114,6 +120,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--bos") == 0) bos = 1;
         else if (strcmp(a, "--no-bos") == 0) bos = 0;
         else if (strcmp(a, "--special") == 0) special = true;
+        else if (strcmp(a, "--json") == 0) json = true;
         else bad = true;
         if (bad) { fprintf(stderr, "tc-generate: bad argument '%s'\n", a); usage(); return 2; }
     }
@@ -122,6 +129,8 @@ int main(int argc, char **argv)
     tc_sampler_t smp;
     if (!tc_sampler_init(&smp, temp, top_p, (uint64_t)seed))
         return die("sampling", "--temp must be 0 or more, --top-p in (0, 1]");
+
+    if (json && n_gen < 2) return die("--json", "an object needs --tokens=2 or more");
 
     arena_t meta = arena_create(1ull << 30, "model");
     arena_t work = arena_create(1ull << 30, "prompt");
@@ -158,6 +167,9 @@ int main(int argc, char **argv)
     if (n_ctx > m.n_ctx_train) return die("--ctx", "longer than the model's context");
     if (n_prompt > n_ctx) return die("prompt", "longer than --ctx");
     if (batch > n_prompt) batch = n_prompt;
+    /* The budget the mask counts down must be one the context can hold. */
+    if (json && n_gen > n_ctx - n_prompt + 1) n_gen = n_ctx - n_prompt + 1;
+    if (json && n_gen < 2) return die("--json", "no room for an object in the context");
 
     const size_t per_token = tc_lm_cache_bytes_per_token(&m);
     const size_t need_s = tc_lm_scratch_bytes(&m, batch, n_ctx, threads);
@@ -176,11 +188,18 @@ int main(int argc, char **argv)
     t_pre = now_s() - t_pre;
     if (st != TC_LM_OK) return die("prefill", tc_lm_status_str(st));
 
+    uint8_t *mask = NULL;
+    tc_json_t js;
+    tc_json_init(&js, 1);
+    if (json && (mask = arena_alloc(&work, (size_t)m.n_vocab, 1)) == NULL)
+        return die("memory", "cannot reserve the mask");
+
     int made = 0, forwards = 0;
     const char *stop = "token limit";
     double t_dec = 0.0;
     while (made < n_gen) {
-        const int32_t id = tc_sample(&smp, logits, m.n_vocab, NULL, &work);
+        if (json) (void)tc_json_mask(&js, &t, n_gen - made, mask);
+        const int32_t id = tc_sample(&smp, logits, m.n_vocab, mask, &work);
         if (id < 0) return die("sampling", "no usable logit: the forward gave NaN or infinity");
         if (id == t.eos) { stop = "end-of-sequence token"; break; }
         size_t n;
@@ -188,6 +207,7 @@ int main(int argc, char **argv)
         fwrite(b, 1, n, stdout);
         fflush(stdout);
         made++;
+        if (json && tc_json_feed(&js, b, n) && tc_json_done(&js)) { stop = "object complete"; break; }
         if (made == n_gen) break;
         if (c.n_past == c.n_ctx) { stop = "context full"; break; }
         const double t0 = now_s();

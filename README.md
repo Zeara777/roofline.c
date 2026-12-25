@@ -17,8 +17,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 
 ```
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
-    is in progress: the BPE tokenizer, the fp32 forward, the KV cache and the
-    sampler are built
+    (BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU, KV cache, sampler) runs on test
+    models and has not run a real one
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
@@ -582,6 +582,15 @@ distribution for the same numbers. A NaN logit is refused rather than sampled
 around. Gated in `test_sampler` against the published splitmix64 sequence,
 hand-computed distributions, and a full sort on 4000 random cases.
 
+**`json_mask.c`** — holds generation to one JSON object. A byte-level acceptor for
+RFC 8259 decides, for each token of the vocabulary, whether the text would still
+be the start of a valid object; the sampler then never sees the others. It also
+counts the bytes needed to finish, and near the token limit it allows only tokens
+that leave room to close, so a run that starts with two tokens or more always
+ends in a complete object. It knows JSON and no schema. Gated in `test_json_mask`
+against the verdict of Python's `json` on 4030 strings, and by 240 runs of a
+random-weight model, all complete.
+
 **`tc-generate`** — a prompt in, text out. Text goes to stdout; the prefill and
 decode rates, the context used, KV-cache bytes per token and peak resident memory
 go to stderr. The prompt is used as given: applying a chat template is the
@@ -591,7 +600,17 @@ tool asks for `--bos` or `--no-bos` instead of guessing.
 ```sh
 ./build/tc-generate model.gguf "The reef is" --bos --tokens=64
 ./build/tc-generate model.gguf "The reef is" --bos --temp=0.8 --top-p=0.9 --seed=1
+./build/tc-generate model.gguf "The reef as JSON:" --bos --json
 ```
+
+**What a context costs.** The KV cache is fp32 and holds
+2 × layers × KV heads × head width × 4 bytes a token, reserved for the whole
+context and resident as it fills. For the shape of Llama-3.1-8B (32 layers, 8 KV
+heads of 128) that is 262,144 bytes a token, so 2 GiB at 8,192 tokens (DERIVED
+from the file's metadata). The context may be anything up to the file's
+`context_length`. The weights come on top and are mapped, so they are resident
+only as far as memory allows. `tc-generate` prints all of this for the run it
+just did, peak resident memory included.
 
 ## Next
 
@@ -644,6 +663,7 @@ tool asks for `--bos` or `--no-bos` instead of guessing.
       logits within 1e-4 of a float64 torch reference on two tiny models
 - [x] A static KV cache, prefill and decode split and timed apart
 - [x] A sampler: greedy, then temperature and top-p from a fixed seed
+- [x] Constrained output: a mask that holds generation to one complete JSON object
 - [ ] **Gate still open:** the same logits from an independent engine
 
 ## Licence and attribution
