@@ -555,7 +555,7 @@ The gate (`test_lm`) is max |Δlogit| < 1e-4 against a float64 torch forward, on
 two tiny random-weight models that between them take every branch of the loader:
 measured 1.3e-5 on the stage-02 kernels and 1.7e-5 on the scalar reference, on
 logits up to 19. The result is memcmp-identical on pools of 1, 2, 3 and 8
-threads, and a Q8_0 copy gives the bits of its own decoded weights.
+threads, and Q8_0 and Q4_K weights give the bits of their own decoded values.
 
 A prompt goes in many tokens at once (**prefill**) and generation feeds one token
 per call (**decode**). Both are the same function; keys and values of every

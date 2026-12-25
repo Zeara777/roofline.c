@@ -334,6 +334,71 @@ static void section_quantized(void)
     tc_lm_free(&f);
 }
 
+/* The same promise for Q4_K, whose 256-weight blocks do not fit the fixture's
+ * width: one wide layer put together here, random blocks, no file. The numbers
+ * mean nothing; that both runs give the same bits is the check. */
+static uint32_t rng_state = 7;
+static uint32_t rnd(void)
+{
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+static void q4_k_pair(tc_lm_mat_t *q, tc_lm_mat_t *f, int n_in, int n_out)
+{
+    const size_t n = (size_t)n_in * (size_t)n_out, bytes = n / TC_Q4_K_QK * TC_Q4_K_BYTES;
+    unsigned char *w = arena_alloc_or_die(&A, bytes, 64);
+    float *back = floats(n);
+    for (size_t i = 0; i < bytes; i++) w[i] = (unsigned char)(rnd() >> 24);
+    for (size_t b = 0; b < bytes; b += TC_Q4_K_BYTES) {
+        const uint16_t d = 0x0C00, dmin = 0x1400;       /* 2^-12 and 2^-10 */
+        memcpy(w + b, &d, 2);
+        memcpy(w + b + 2, &dmin, 2);
+    }
+    CHECK(tc_dequant(back, w, n, GGML_TYPE_Q4_K));
+    *q = (tc_lm_mat_t){ w, GGML_TYPE_Q4_K, n_in, n_out };
+    *f = (tc_lm_mat_t){ back, GGML_TYPE_F32, n_in, n_out };
+}
+
+static void section_q4_k(void)
+{
+    enum { D = 256, V = 32, T = 9 };
+    static float one[D];
+    static double freq[32];
+    for (int i = 0; i < D; i++) one[i] = 1.0f;
+    tc_ref_rope_freqs(freq, 64, 10000.0, NULL);
+    tc_lm_block_t bq = { .attn_norm = one, .ffn_norm = one }, bf = bq;
+    tc_lm_t q = { .n_layer = 1, .d_model = D, .n_head = 4, .n_kv_head = 1, .head_dim = 64,
+                  .d_ffn = 512, .n_vocab = V, .n_ctx_train = T, .rms_eps = 1e-5f,
+                  .norm = one, .blocks = &bq, .rope_freq = freq };
+    tc_lm_t f = q;
+    f.blocks = &bf;
+    q4_k_pair(&q.embd, &f.embd, D, V);
+    q4_k_pair(&q.output, &f.output, D, V);
+    q4_k_pair(&bq.q, &bf.q, D, D);
+    q4_k_pair(&bq.k, &bf.k, D, 64);
+    q4_k_pair(&bq.v, &bf.v, D, 64);
+    q4_k_pair(&bq.out, &bf.out, D, D);
+    q4_k_pair(&bq.gate, &bf.gate, D, 512);
+    q4_k_pair(&bq.up, &bf.up, D, 512);
+    q4_k_pair(&bq.down, &bf.down, 512, D);
+    static const int32_t ids[T] = { 3, 1, 4, 1, 5, 9, 2, 6, 31 };
+    static float a[T * V], b[T * V];
+    tc_lm_cache_t c;
+    CHECK(tc_lm_cache_init(&c, &q, T, &A));
+    /* eight at once take the kernel's panel path, the ninth its GEMV path */
+    const int cut[2] = { T - 1, 1 };
+    CHECK(run_cut(&q, &c, ids, T, cut, a, NULL));
+    CHECK(run_cut(&f, &c, ids, T, cut, b, NULL));
+    CHECK(memcmp(a, b, sizeof a) == 0);
+    CHECK(isfinite(a[0]) && a[0] != a[1]);
+    tc_pool_t *p = tc_pool_create(4);
+    CHECK(run_cut(&q, &c, ids, T, cut, b, p));
+    CHECK(memcmp(a, b, sizeof a) == 0);
+    tc_pool_destroy(p);
+    printf("   Q4_K layer: the bits of its decoded weights, prefill and decode, on 1 and 4 threads\n");
+}
+
 /* ---------------------------------------------------------------- contract */
 
 static void section_contract(void)
@@ -571,6 +636,7 @@ int main(void)
     section_model("lm_tied", FX_TIED, TIED);
     section_cache();
     section_quantized();
+    section_q4_k();
     section_contract();
     section_refusals();
     section_real();
