@@ -175,7 +175,8 @@ mark is reported rather than guessed.
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | `tc-flops` | **built**; fp32 peak 101.8–102.1 GFLOP/s /thread, 473.7–496.9 /chip (median 487.4) over three quiet runs on 2026-12-12; ridge 7.6–8.0 flops/byte; loaded runs read 433.9–456.8 |
-| Unicode tables | generated, not yet wired up |
+| `io/` tokenizer | **built** for the Llama-3 family (`llama-bpe`), 16,198 checks; splits and ids at equality on 1534 texts against the `regex` package and open_clip's merge loop, and on 332 texts with the real 128,256-token vocabulary (opt-in, `TC_REAL_GGUF`); not compared with a reference Llama tokenizer |
+| Unicode tables | generated (Unicode 13.0.0), used by the tokenizer |
 | `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |
 | `io/` ppm decoder | **built**, 93 checks; P6/P5 only, strict header, gated against the preprocessing fixture |
 | `tc-encode` | **built**; file → embedding, and `--compare` measures what a precision costs |

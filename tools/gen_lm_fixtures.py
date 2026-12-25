@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Fixtures for the language-model half of the engine.
+
+    .venv/bin/python tools/gen_lm_fixtures.py tokenizer
+    .venv/bin/python tools/gen_lm_fixtures.py tokenizer-real MODEL.gguf
+
+No download and no network. `tokenizer` trains a tiny byte-level BPE vocabulary
+on the text below and writes tests/fixtures/tokenizer.gguf. `tokenizer-real`
+reads the vocabulary of a Llama-3 GGUF in place and writes only texts and the
+token ids expected for them, to tests/fixtures/tokenizer_real.gguf; no part of
+the vocabulary is copied.
+
+Where the expected ids come from. Neither the C code nor a port of it:
+
+  the split   the published llama-bpe pattern, run by the `regex` package
+  the merges  the merge loop of open_clip's SimpleTokenizer (OpenAI's code)
+  the bytes   the byte alphabet of the same file
+
+What is written here is the glue between them. That makes this an independent
+check of each stage, and not a comparison with a reference Llama tokenizer:
+none is available offline.
+"""
+import argparse
+import mmap
+import os
+import random
+import re
+import struct
+import sys
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import gguf_writer as gw  # noqa: E402
+
+FIXTURES = ROOT / "tests" / "fixtures"
+SEED = 20261225
+GGML_I32 = 26
+
+PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+           r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+class Writer(gw.GGUFWriter):
+    """The repo's writer plus the two 32-bit integer forms a tokenizer needs."""
+
+    def add_i32_array(self, key, vals):
+        self.kv.append((key, struct.pack("<IIQ", gw.T_ARRAY, gw.T_INT32, len(vals))
+                        + struct.pack(f"<{len(vals)}i", *vals)))
+
+    def add_i32(self, name, vals):
+        self.tensors.append((name, np.ascontiguousarray(vals, dtype="<i4"), GGML_I32))
+
+    def add_bytes(self, name, data):
+        self.add_tensor(name, np.frombuffer(data, dtype=np.uint8), "u8")
+
+
+# ---------------------------------------------------------------- the reference
+
+class RefTokenizer:
+    def __init__(self, tokens, types, merges):
+        import regex
+        from open_clip.tokenizer import SimpleTokenizer, bytes_to_unicode
+        self.pat = regex.compile(PATTERN)
+        self.enc = bytes_to_unicode()
+        self.vocab = {t: i for i, (t, ty) in enumerate(zip(tokens, types)) if ty == 1}
+        self.special = [(t, i) for i, (t, ty) in enumerate(zip(tokens, types)) if ty != 1]
+
+        # open_clip's loop marks the end of a word on its last symbol. Giving
+        # every merge a marked twin half a rank later makes the marker inert:
+        # unmarked occurrences join first, the marked one directly after, and
+        # both before the next merge.
+        ranks = {}
+        for r, m in enumerate(merges):
+            a, b = m.split(" ")
+            ranks[(a, b)] = float(r)
+            ranks[(a, b + "</w>")] = r + 0.5
+
+        class Loop:                     # the attributes SimpleTokenizer.bpe reads
+            pass
+        self.loop = Loop()
+        self.loop.bpe_ranks, self.loop.cache = ranks, {}
+        self.bpe = SimpleTokenizer.bpe
+
+    def split(self, text):
+        pieces = self.pat.findall(text)
+        assert "".join(pieces) == text
+        return pieces
+
+    def by_id(self, piece):
+        """The same merges read from the ids alone: join the pair whose result
+        has the lowest id. A Llama vocabulary is in rank order, so this uses the
+        merge list not at all, and must agree with it."""
+        w = list(piece)
+        while True:
+            c = [(self.vocab.get(w[i] + w[i + 1], 1 << 30), i) for i in range(len(w) - 1)]
+            if not c or min(c)[0] == 1 << 30:
+                return [self.vocab[s] for s in w]
+            i = min(c)[1]
+            w[i:i + 2] = [w[i] + w[i + 1]]
+
+    def encode(self, text, special=False):
+        if special:
+            # one split point at a time, leftmost first, longest on a tie
+            hits = [(text.find(n), -len(n), n, j) for n, j in self.special if n in text]
+            if hits:
+                at, _, n, j = min(hits)
+                return self.encode(text[:at]) + [j] + self.encode(text[at + len(n):], True)
+        out = []
+        for p in self.split(text):
+            s = "".join(self.enc[b] for b in p.encode("utf-8"))
+            if s in self.vocab:
+                out.append(self.vocab[s])
+                continue
+            assert "</w>" not in s
+            got = [self.vocab[x] for x in
+                   self.bpe(self.loop, s).replace("</w>", "").split(" ")]
+            assert got == self.by_id(s), (p, got, self.by_id(s))
+            out += got
+        return out
+
+
+# ---------------------------------------------------------------------- texts
+
+CORPUS = """The reef is quiet in the morning. The light comes in low, and the water is
+clear enough to count the fish. There are 12 of them, then 120, then 1024.
+{"name": "reef", "depth": 12, "clear": true, "fish": [1, 2, 3], "note": null}
+{"name": "wall", "depth": 40, "clear": false, "fish": [], "note": "the current is strong"}
+for (int i = 0; i < n; i++) { sum += x[i] * w[i]; }
+It's what they'd call a good day; we've seen better, and we'll see worse. I'm sure.
+The engine reads the weights once per token, and the memory is the limit.
+"""
+
+TEXTS = [
+    "Hello, world!",
+    "The quick brown fox jumps over the lazy dog.",
+    "It's what they'd say; WE'LL see, I'M sure you've DON'T",
+    "'s 't're'ving 'LLama 'x '",
+    "1 12 123 1234 12345 3.14159 1,000,000 2026-12-25",
+    "a  b   c    d\te\t\tf",
+    "line one\nline two\n\n\nline five\r\nwindows\r\n\r\n  indented\n    more   ",
+    "   leading and trailing   ",
+    " \n \n x", "\n", " ", "   ", "\t \n\t ", "x\n ", "!!!\n\n\n!?",
+    '{"cmd": "open", "args": ["a b", 3, -1.5e-3, true, null], "k": {"\\u00e9": "\\n"}}',
+    "for (int i = 0; i < n; i++) { sum += x[i] * w[i]; }  // done",
+    "def f(x):\n\treturn x ** 2  # square\n",
+    "caf\u00e9 na\u00efve Stra\u00dfe \u0141\u00f3d\u017a \u00c5ngstr\u00f6m e\u0301",
+    "\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac \u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u05e2\u05d1\u05e8\u05d9\u05ea \u0627\u0644\u0639\u0631\u0628\u064a\u0629",
+    "\u4e2d\u6587\u5206\u8bcd\u6d4b\u8bd5\u3002\u65e5\u672c\u8a9e\u306e\u30c6\u30b9\u30c8 \ud55c\uad6d\uc5b4",
+    "\u0939\u093f\u0928\u094d\u0926\u0940 \u0e20\u0e32\u0e29\u0e32\u0e44\u0e17\u0e22 \u0661\u0662\u0663\u0664 \u2167 \u00bd\u00b2",
+    "\U0001f600\U0001f44d\U0001f3fd \U0001f468\u200d\U0001f469\u200d\U0001f467 \u2764\ufe0f",
+    "\u00a0nbsp\u2003em\u3000ideographic\u2028ls",
+    "'\u017f'\u017fo long s", "a" * 40, "ab" * 50, " " * 90 + "x", "=" * 70 + "\n",
+    "internationalization antidisestablishmentarianism pneumonoultramicroscopic",
+    "https://example.com/a/b?c=d&e=f#g user@example.com C:\\dir\\file.txt",
+]
+
+
+def table_classes():
+    """The engine's own classes, parsed from src/unicode_tables.h."""
+    src = (ROOT / "src" / "unicode_tables.h").read_text()
+    out = {}
+    for name in ("uc_letter", "uc_number", "uc_space"):
+        body = src.split(f"static const uc_range_t {name}[] = {{")[1].split("};")[0]
+        s = set()
+        for lo, hi in re.findall(r"\{0x([0-9A-F]+),0x([0-9A-F]+)\}", body):
+            s.update(range(int(lo, 16), int(hi, 16) + 1))
+        out[name] = s
+    return out
+
+
+def random_texts(rng, count):
+    """Strings dense in class changes, over code points that the tables and the
+    `regex` package put in the same class. The two disagree on characters newer
+    than Unicode 13 and on U+001C..U+001F; the counts are printed, because a
+    filter nobody sees is a hidden allowance."""
+    import regex
+    tab = table_classes()
+    agree = {}
+    seen = set()
+    for name, p in (("uc_letter", r"\p{L}"), ("uc_number", r"\p{N}"), ("uc_space", r"\s")):
+        r = regex.compile(p)
+        eng = {c for c in range(0x110000) if not 0xD800 <= c < 0xE000 and r.fullmatch(chr(c))}
+        print(f"  {name:10s} table {len(tab[name])}, regex {len(eng)}, "
+              f"table only {len(tab[name] - eng)}, regex only {len(eng - tab[name])}")
+        agree[name] = sorted(tab[name] & eng)
+        seen |= tab[name] | eng
+    other = [c for c in range(0x21, 0x3000) if c not in seen] + list(range(0x1F300, 0x1F600))
+    pools = [agree["uc_letter"], agree["uc_number"], agree["uc_space"], other,
+             [ord(c) for c in "abcSTRtdmLlvVeE"], [ord(c) for c in "0123456789"],
+             [0x20], [0x0A, 0x0D], [0x27], [0x20, 0x09, 0x0A], [ord(c) for c in ".,;{}[]\"-"]]
+    return ["".join(chr(rng.choice(rng.choice(pools))) for _ in range(rng.randint(1, 24)))
+            for _ in range(count)]
+
+
+def add_texts(w, prefix, texts, columns):
+    """Texts as one byte tensor with offsets, and per column one id tensor."""
+    enc = [t.encode("utf-8") for t in texts]
+    w.add_bytes(f"{prefix}.text", b"".join(enc))
+    w.add_i32(f"{prefix}.text_off", np.cumsum([0] + [len(e) for e in enc]))
+    for name, rows in columns.items():
+        w.add_i32(f"{prefix}.{name}", [x for r in rows for x in r])
+        w.add_i32(f"{prefix}.{name}_off", np.cumsum([0] + [len(r) for r in rows]))
+
+
+# -------------------------------------------------------- the tiny vocabulary
+
+def train_vocab(size):
+    """Plain BPE training on CORPUS: join the most frequent adjacent pair, ties
+    by spelling. Returns tokens, types and merges in the layout a GGUF uses."""
+    import regex
+    from open_clip.tokenizer import bytes_to_unicode
+    enc = bytes_to_unicode()
+    words = [["".join(enc[b]) for b in p.encode()] for p in regex.findall(PATTERN, CORPUS)]
+    tokens, merges = list(enc.values()), []
+    extra = [("zqx", 1),                # a token no merge reaches
+             ("<|begin_of_text|>", 3), ("<|end_of_text|>", 3), ("<|eot_id|>", 3),
+             ("<mark>", 4), ("<mark>+", 4)]     # one a prefix of the other
+    while len(tokens) + len(extra) < size:
+        count = {}
+        for word in words:
+            for p in zip(word, word[1:]):
+                count[p] = count.get(p, 0) + 1
+        a, b = max(count, key=lambda p: (count[p], p))
+        merges.append(f"{a} {b}")
+        tokens.append(a + b)
+        for word in words:
+            i = 0
+            while i + 1 < len(word):
+                if word[i] == a and word[i + 1] == b:
+                    word[i:i + 2] = [a + b]
+                i += 1
+    types = [1] * len(tokens) + [ty for _, ty in extra]
+    tokens += [t for t, _ in extra]
+    return tokens, types, merges
+
+
+def add_vocab(w, tokens, types, merges):
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "llama-bpe")
+    w.add_string_array("tokenizer.ggml.tokens", tokens)
+    w.add_i32_array("tokenizer.ggml.token_type", types)
+    w.add_string_array("tokenizer.ggml.merges", merges)
+    w.add_u32("tokenizer.ggml.bos_token_id", tokens.index("<|begin_of_text|>"))
+    w.add_u32("tokenizer.ggml.eos_token_id", tokens.index("<|eot_id|>"))
+
+
+VOCAB = 448
+
+
+def make_tokenizer():
+    rng = random.Random(SEED)
+    tokens, types, merges = train_vocab(VOCAB)
+    ref = RefTokenizer(tokens, types, merges)
+    w = Writer(str(FIXTURES / "tokenizer.gguf"))
+    w.add_string("general.architecture", "tc-tokenizer-fixtures")
+    w.add_u32("fixtures.seed", SEED)
+    add_vocab(w, tokens, types, merges)
+
+    texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500)
+    add_texts(w, "plain", texts, {
+        "ids": [ref.encode(t) for t in texts],
+        "pieces": [[len(p.encode("utf-8")) for p in ref.split(t)] for t in texts]})
+    sp = ["<|begin_of_text|>Hello<|eot_id|>", "<mark>+<mark> +<mark>++", "a<|eot_id|",
+          "<|eot_id|><|eot_id|>\n\n<|end_of_text|> <mark>", "  <mark>  x", ""]
+    add_texts(w, "special", sp, {"ids": [ref.encode(t, True) for t in sp],
+                                 "ids_plain": [ref.encode(t) for t in sp]})
+    n = w.write()
+    print(f"wrote {w.path}  ({n / 1024:.1f} KiB; {len(tokens)} tokens, {len(merges)} merges, "
+          f"{len(texts)} texts)")
+
+
+# --------------------------------------------------------- the real vocabulary
+
+def read_metadata(path, keys):
+    """Just enough of a GGUF v3 reader to take named metadata in place."""
+    fmt = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q",
+           11: "q", 12: "d"}
+    out = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        magic, _, _, n_kv = struct.unpack_from("<IIQQ", m, 0)
+        assert magic == gw.MAGIC, "not a GGUF file"
+        p = 24
+
+        def string():
+            nonlocal p
+            n, = struct.unpack_from("<Q", m, p)
+            s = m[p + 8:p + 8 + n]
+            p += 8 + n
+            return s.decode("utf-8")
+
+        def value(ty):
+            nonlocal p
+            if ty == gw.T_STRING:
+                return string()
+            if ty == gw.T_ARRAY:
+                ety, n = struct.unpack_from("<IQ", m, p)
+                p += 12
+                if ety == gw.T_STRING:
+                    return [string() for _ in range(n)]
+                v = struct.unpack_from(f"<{n}{fmt[ety]}", m, p)
+                p += struct.calcsize(f"<{n}{fmt[ety]}")
+                return list(v)
+            v, = struct.unpack_from("<" + fmt[ty], m, p)
+            p += struct.calcsize("<" + fmt[ty])
+            return v
+
+        for _ in range(n_kv):
+            key = string()
+            ty, = struct.unpack_from("<I", m, p)
+            p += 4
+            v = value(ty)
+            if key in keys:
+                out[key] = v
+    return out
+
+
+def make_tokenizer_real(path):
+    rng = random.Random(SEED + 1)
+    k = "tokenizer.ggml."
+    md = read_metadata(path, {k + "model", k + "pre", k + "tokens", k + "token_type",
+                              k + "merges"})
+    assert (md[k + "model"], md[k + "pre"]) == ("gpt2", "llama-bpe")
+    tokens, types, merges = md[k + "tokens"], md[k + "token_type"], md[k + "merges"]
+    ref = RefTokenizer(tokens, types, merges)
+    w = Writer(str(FIXTURES / "tokenizer_real.gguf"))
+    w.add_string("general.architecture", "tc-tokenizer-fixtures")
+    w.add_u32("fixtures.seed", SEED + 1)
+    w.add_u32("real.n_vocab", len(tokens))
+    w.add_u32("real.n_merges", len(merges))
+    texts = TEXTS + [CORPUS] + random_texts(rng, 300)
+    ids = [ref.encode(t) for t in texts]
+    add_texts(w, "plain", texts, {"ids": ids})
+    n = w.write()
+    print(f"wrote {w.path}  ({n / 1024:.1f} KiB; {len(texts)} texts, "
+          f"{sum(map(len, ids))} ids)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="what", required=True)
+    sub.add_parser("tokenizer")
+    sub.add_parser("tokenizer-real").add_argument("model")
+    args = ap.parse_args()
+    if args.what == "tokenizer":
+        make_tokenizer()
+    else:
+        make_tokenizer_real(args.model)
+
+
+if __name__ == "__main__":
+    main()

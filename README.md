@@ -17,7 +17,7 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 
 ```
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
-    (BPE tokenizer, RMSNorm/RoPE/GQA/SwiGLU) is deferred
+    is in progress: the BPE tokenizer is built, the forward is not
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
@@ -515,6 +515,29 @@ already exists rather than a second file format. `tools/gguf_writer.py` is a
 pure-Python mirror of `src/gguf.c` — writing with one and reading with the other
 round-trips the format through two independent implementations.
 
+## The language-model path
+
+**`tokenizer.c`** — text to token ids and back: byte-level BPE for the Llama-3
+family. Vocabulary, merges, token types and the pre-tokenizer's name are read
+from the GGUF, and a file that lacks one of them, or names a pre-tokenizer other
+than `llama-bpe`, is refused. The split pattern uses `\p{L}`, `\p{N}` and `\s`,
+which no libc regex has, so it is hand-written over the range tables in
+`src/unicode_tables.h`. The merges run on a heap that is gated against the plain
+definition, `tc_ref_bpe`. Control tokens such as `<|eot_id|>` are recognised in
+the text only when the caller asks for it, so text from outside cannot spell one.
+
+The gate is equality of splits and ids, and a byte-exact round trip
+(`test_tokenizer`, 1534 texts on a 448-token vocabulary trained for the fixture).
+The expected values come from the published pattern run by the `regex` package
+and from the merge loop of open_clip's own tokenizer, not from a port of this
+code. With `TC_REAL_GGUF` set to a Llama-3 file the same check runs on the real
+128,256-token vocabulary: 332 texts, 6,019 ids, all equal.
+
+What that does not show: no reference Llama tokenizer was available offline, so
+agreement with one is **not verified**. Two differences are known. Letters and
+digits added after Unicode 13 are classed as punctuation, and U+001C to U+001F
+count as whitespace here but not in a current regex engine.
+
 ## Next
 
 - [x] Scalar fp32 reference kernels: matmul, softmax, layernorm, gelu
@@ -561,7 +584,8 @@ round-trips the format through two independent implementations.
 - [ ] *Deferred by design:* a tensor descriptor and op dispatch — the reference
       kernels take raw pointers so the indexing stays checkable; the descriptor
       arrives when a graph needs it (see `src/ops.h`)
-- [ ] *Deferred:* BPE tokenizer and the causal-LM path
+- [x] BPE tokenizer for the Llama-3 family, gated at equality
+- [ ] The causal-LM path: RMSNorm, RoPE, grouped-query attention, SwiGLU
 
 ## Licence and attribution
 

@@ -1,0 +1,393 @@
+/* Gate for the byte-level BPE tokenizer (src/tokenizer.c).
+ *
+ * The gate is equality: a token id is right or it is wrong. Expected splits and
+ * ids come from tools/gen_lm_fixtures.py, which runs the published pattern on
+ * the `regex` package and the merges on open_clip's own BPE loop, so neither
+ * stage is compared with a second copy of this C code. What that does not
+ * cover: no reference Llama tokenizer was available offline, so agreement with
+ * one is not claimed here.
+ *
+ * tokenizer.gguf holds a 448-token vocabulary trained for the purpose, and runs
+ * everywhere. tokenizer_real.gguf holds texts and expected ids for the real
+ * Llama-3 vocabulary and needs the model file that has it:
+ *
+ *   TC_REAL_GGUF=/path/to/llama-3.gguf ./build/test_tokenizer
+ */
+#include "tt.h"
+#include "arena.h"
+#include "gguf.h"
+#include "tokenizer.h"
+
+#include <stdint.h>
+
+#define FX_TINY "tests/fixtures/tokenizer.gguf"
+#define FX_REAL "tests/fixtures/tokenizer_real.gguf"
+
+static arena_t A, S;                        /* tables; scratch */
+
+static uint32_t rng_state = 1;
+static uint32_t rnd(void)
+{
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+/* ---- fixture access: a list of rows, flat with offsets */
+
+typedef struct { const int32_t *off, *val; size_t rows; } rows_t;
+
+static const gguf_tensor_t *tensor(const gguf_t *g, const char *name, ggml_type_t type)
+{
+    const gguf_tensor_t *t = gguf_tensor(g, name);
+    if (t == NULL || t->type != type) {
+        fprintf(stderr, "  missing fixture '%s'\n", name);
+        exit(1);
+    }
+    return t;
+}
+
+static rows_t rows(const gguf_t *g, const char *name)
+{
+    char off[64];
+    snprintf(off, sizeof off, "%s_off", name);
+    const gguf_tensor_t *o = tensor(g, off, GGML_TYPE_I32);
+    return (rows_t){ o->data, tensor(g, name, GGML_TYPE_I32)->data, (size_t)o->n_elem - 1 };
+}
+
+typedef struct { const char *bytes; const int32_t *off; size_t n; } texts_t;
+
+static texts_t texts(const gguf_t *g, const char *prefix)
+{
+    char nm[64];
+    snprintf(nm, sizeof nm, "%s.text", prefix);
+    const char *b = tensor(g, nm, GGML_TYPE_I8)->data;
+    snprintf(nm, sizeof nm, "%s.text_off", prefix);
+    const gguf_tensor_t *o = tensor(g, nm, GGML_TYPE_I32);
+    return (texts_t){ b, o->data, (size_t)o->n_elem - 1 };
+}
+
+/* ---- the checks every text gets */
+
+/* ids equal to the expected row, and the ids' bytes equal to the text. */
+static bool encode_matches(const tc_tokenizer_t *t, const char *s, size_t n, bool special,
+                           rows_t want, size_t row)
+{
+    int32_t *ids = malloc((n + 1) * sizeof *ids);
+    size_t k = 0;
+    if (ids == NULL) exit(1);
+    const tc_tok_status_t st = tc_tok_encode(t, s, n, special, ids, n, &k, &S);
+    const size_t wn = (size_t)(want.off[row + 1] - want.off[row]);
+    bool ok = st == TC_TOK_OK && k == wn &&
+              (wn == 0 || memcmp(ids, want.val + want.off[row], wn * sizeof *ids) == 0);
+
+    size_t at = 0;
+    for (size_t i = 0; ok && i < k; i++) {
+        size_t len;
+        const char *b = tc_tok_bytes(t, ids[i], &len);
+        ok = b != NULL && at + len <= n && memcmp(s + at, b, len) == 0;
+        at += len;
+    }
+    ok = ok && at == n;
+    if (!ok) {
+        fprintf(stderr, "  text %zu (%zu bytes): %s, %zu ids, expected %zu\n   got ",
+                row, n, tc_tok_status_str(st), k, wn);
+        for (size_t i = 0; i < k && i < 24; i++) fprintf(stderr, " %d", (int)ids[i]);
+        fprintf(stderr, "\n   want");
+        for (size_t i = 0; i < wn && i < 24; i++)
+            fprintf(stderr, " %d", (int)want.val[want.off[row] + (int32_t)i]);
+        fprintf(stderr, "\n");
+    }
+    free(ids);
+    return ok;
+}
+
+/* The heap in tc_tok_encode against the definition, on one piece. Skips a
+ * piece that is a whole token, which never reaches the merges. */
+static int heap_matches_ref(const tc_tokenizer_t *t, const char *s, size_t n)
+{
+    int32_t *a = malloc(n * sizeof *a), *b = malloc(n * sizeof *b);
+    size_t k = 0;
+    if (a == NULL || b == NULL) exit(1);
+    int r = 0;
+    if (tc_tok_encode(t, s, n, false, a, n, &k, &S) != TC_TOK_OK) r = -1;
+    else if (k > 1) {
+        const size_t kr = tc_ref_bpe(t, s, n, b);
+        r = kr == k && memcmp(a, b, k * sizeof *a) == 0 ? 1 : -1;
+    }
+    free(a); free(b);
+    return r;
+}
+
+/* ---- sections */
+
+static void section_fixture(const tc_tokenizer_t *t, const gguf_t *fx)
+{
+    const texts_t tx = texts(fx, "plain");
+    const rows_t ids = rows(fx, "plain.ids"), pcs = rows(fx, "plain.pieces");
+    CHECK_EQ_U(ids.rows, tx.n);
+    CHECK_EQ_U(pcs.rows, tx.n);
+    size_t n_pieces = 0, n_merged = 0;
+    for (size_t i = 0; i < tx.n; i++) {
+        const char *s = tx.bytes + tx.off[i];
+        const size_t n = (size_t)(tx.off[i + 1] - tx.off[i]);
+
+        bool split_ok = true;
+        size_t at = 0;
+        int32_t p = pcs.off[i];
+        while (at < n && split_ok) {
+            const size_t l = tc_tok_next_piece(s + at, n - at);
+            split_ok = p < pcs.off[i + 1] && l == (size_t)pcs.val[p];
+            if (split_ok) {
+                const int r = heap_matches_ref(t, s + at, l);
+                CHECK(r >= 0);
+                n_merged += r > 0;
+            }
+            at += l; p++; n_pieces++;
+        }
+        split_ok = split_ok && p == pcs.off[i + 1];
+        CHECK(split_ok);
+        if (!split_ok) fprintf(stderr, "  text %zu splits differently near byte %zu\n", i, at);
+        CHECK(encode_matches(t, s, n, false, ids, i));
+    }
+    printf("   %zu texts, %zu pieces (%zu through the merges): splits, ids and round trip exact\n",
+           tx.n, n_pieces, n_merged);
+
+    const texts_t sp = texts(fx, "special");
+    const rows_t with = rows(fx, "special.ids"), without = rows(fx, "special.ids_plain");
+    for (size_t i = 0; i < sp.n; i++) {
+        const char *s = sp.bytes + sp.off[i];
+        const size_t n = (size_t)(sp.off[i + 1] - sp.off[i]);
+        CHECK(encode_matches(t, s, n, true, with, i));
+        CHECK(encode_matches(t, s, n, false, without, i));
+    }
+}
+
+/* Splits worked out by hand from the pattern, '|' between pieces. */
+static void section_by_hand(void)
+{
+    static const char *const CASE[] = {
+        "it|'s", "IT|'LL", "''|re", "x|'v", "rock|'n",       /* 'v and 'n are no suffix */
+        " a", " | a", "  | a", "\t|\ta", "123|456|7", " |12", "a|1|b",
+        " .,!|x", ".\n\n|x", " \n \n| x", " \n \n|  | x", "a|   ", "a|  | b", "\r\n|a",
+        "((|a", "\"a|\":", "$a|$|1", "\xC3\xA9t\xC3\xA9", "a|\xCC\x81",     /* e-acute; a combining mark is not \p{L} */
+        "\xC2\xA0\x61",                                     /* NBSP leads a word */
+    };
+    for (size_t i = 0; i < sizeof CASE / sizeof CASE[0]; i++) {
+        char text[64];
+        size_t n = 0, cut[16], nc = 0;
+        for (const char *p = CASE[i]; *p; p++) {
+            if (*p == '|') cut[nc++] = n;
+            else text[n++] = *p;
+        }
+        cut[nc++] = n;
+        size_t at = 0, k = 0;
+        bool ok = true;
+        while (at < n && ok) {
+            at += tc_tok_next_piece(text + at, n - at);
+            ok = k < nc && cut[k++] == at;
+        }
+        ok = ok && k == nc;
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  by hand: \"%s\"\n", CASE[i]);
+    }
+    CHECK_EQ_U(tc_tok_next_piece("", 0), 0);
+}
+
+static void section_contract(const tc_tokenizer_t *t)
+{
+    static const struct { const char *s; size_t n; } BAD[] = {
+        { "a\x80", 2 }, { "\xC3", 1 }, { "\xC0\xAF", 2 }, { "\xE0\x80\x80", 3 },
+        { "\xED\xA0\x80", 3 }, { "\xF4\x90\x80\x80", 4 }, { "\xFF", 1 }, { "\xE2\x82", 2 },
+    };
+    int32_t ids[64];
+    size_t n;
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        n = 9;
+        CHECK(tc_tok_encode(t, BAD[i].s, BAD[i].n, true, ids, 64, &n, &S) == TC_TOK_BAD_UTF8);
+        CHECK_EQ_U(n, 0);
+    }
+    /* NUL is a character like another */
+    CHECK(tc_tok_encode(t, "a\0b", 3, false, ids, 64, &n, &S) == TC_TOK_OK);
+    CHECK_EQ_U(n, 3);
+    CHECK(tc_tok_encode(t, "", 0, true, ids, 0, &n, &S) == TC_TOK_OK);
+    CHECK_EQ_U(n, 0);
+
+    CHECK(tc_tok_encode(t, "qqqq", 4, false, ids, 3, &n, &S) == TC_TOK_NO_ROOM);
+    CHECK_EQ_U(n, 0);
+    CHECK(tc_tok_encode(t, "<|eot_id|>", 10, true, ids, 0, &n, &S) == TC_TOK_NO_ROOM);
+    CHECK(tc_tok_encode(t, "qqqq", 4, false, ids, 4, &n, &S) == TC_TOK_OK);
+    CHECK_EQ_U(n, 4);
+    arena_t none = { 0 };
+    CHECK(tc_tok_encode(t, "qqqq", 4, false, ids, 4, &n, &none) == TC_TOK_NO_SCRATCH);
+    CHECK_EQ_U(arena_used(&S), 0);
+
+    /* The whole-piece rule: a token the merges cannot reach is still used. */
+    const int32_t zqx = t->n_vocab - 6;
+    CHECK(tc_tok_encode(t, "zqx", 3, false, ids, 64, &n, &S) == TC_TOK_OK);
+    CHECK(n == 1 && ids[0] == zqx);
+    CHECK_EQ_U(tc_ref_bpe(t, "zqx", 3, ids), 3);
+
+    size_t len = 7;
+    CHECK(tc_tok_bytes(t, -1, &len) == NULL && len == 0);
+    CHECK(tc_tok_bytes(t, t->n_vocab, &len) == NULL && len == 0);
+    CHECK(tc_tok_special_id(t, "<|eot_id|>") == t->eos && t->eos >= 0);
+    CHECK(tc_tok_special_id(t, "<|begin_of_text|>") == t->bos && t->bos >= 0);
+    CHECK(tc_tok_special_id(t, "zqx") == -1);
+    CHECK(tc_tok_is_special(t, t->eos) && !tc_tok_is_special(t, 0));
+    CHECK(t->add_bos == -1);                        /* the file does not say */
+
+    /* Heap against definition on long pieces, where most joins happen, and a
+     * piece long enough that a quadratic encoder would be felt. */
+    static const char POOL[] = "theisandofrc";
+    char buf[600];
+    int merged = 0;
+    for (int k = 0; k < 200; k++) {
+        const size_t m = 16 + rnd() % (sizeof buf - 16);
+        for (size_t i = 0; i < m; i++) buf[i] = POOL[rnd() % (sizeof POOL - 1)];
+        const int r = heap_matches_ref(t, buf, m);
+        CHECK(r >= 0);
+        merged += r > 0;
+    }
+    CHECK(merged == 200);
+    const size_t big = 200000;
+    char *s = malloc(big);
+    int32_t *out = malloc(big * sizeof *out);
+    if (s == NULL || out == NULL) exit(1);
+    for (size_t i = 0; i < big; i++) s[i] = POOL[rnd() % (sizeof POOL - 1)];
+    CHECK(tc_tok_encode(t, s, big, false, out, big, &n, &S) == TC_TOK_OK);
+    CHECK(n > 0 && n < big);
+    free(s); free(out);
+}
+
+/* Each edit makes the file one that must be refused; the message must say why.
+ * The parsed descriptors are edited in memory and put back. */
+static void refused(const gguf_t *g, const char *needle)
+{
+    const size_t mark = arena_mark(&A);
+    tc_tokenizer_t t;
+    const bool ok = tc_tok_load(&t, g, &A);
+    CHECK(!ok);
+    const bool says = !ok && strstr(t.err, needle) != NULL;
+    CHECK(says);
+    if (!says) fprintf(stderr, "  expected \"%s\", got \"%s\"\n", needle, ok ? "loaded" : t.err);
+    arena_release(&A, mark);
+}
+
+static void section_refusals(gguf_t *g)
+{
+#define STR(lit) ((gguf_str_t){ lit, sizeof lit - 1 })
+#define WITH(lvalue, value, needle) do {                                      \
+        const __typeof__(lvalue) keep_ = (lvalue);                            \
+        (lvalue) = (value); refused(g, needle); (lvalue) = keep_;             \
+    } while (0)
+    static const char *const KEY[] = { "tokenizer.ggml.model", "tokenizer.ggml.pre",
+        "tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges" };
+    for (size_t i = 0; i < sizeof KEY / sizeof KEY[0]; i++) {
+        gguf_kv_t *kv = (gguf_kv_t *)gguf_find(g, KEY[i]);
+        CHECK(kv != NULL);
+        if (kv == NULL) return;
+        const gguf_str_t keep = kv->key;
+        kv->key = STR("x");
+        refused(g, KEY[i]);
+        kv->key = keep;
+    }
+    gguf_kv_t *model = (gguf_kv_t *)gguf_find(g, KEY[0]), *pre = (gguf_kv_t *)gguf_find(g, KEY[1]),
+              *bos = (gguf_kv_t *)gguf_find(g, "tokenizer.ggml.bos_token_id");
+    gguf_arr_t *tok = &((gguf_kv_t *)gguf_find(g, KEY[2]))->v.arr,
+               *typ = &((gguf_kv_t *)gguf_find(g, KEY[3]))->v.arr,
+               *mrg = &((gguf_kv_t *)gguf_find(g, KEY[4]))->v.arr;
+    WITH(model->v.str, STR("llama"), "'llama' not implemented");
+    WITH(pre->v.str, STR("qwen2"), "'qwen2' not implemented");
+    WITH(typ->len, typ->len - 1, "token types for");
+    WITH(tok->strs[0], STR(""), "is empty");
+    WITH(tok->strs[0], STR("\xE4\xB8\xAD"), "byte alphabet");
+    WITH(tok->strs[0], STR("\""), "same bytes");            /* token 1 is '"' */
+    WITH(tok->strs[0], STR("!!!!"), "no token for byte 0x21");
+    WITH(mrg->strs[0], STR("ab"), "is not a pair");
+    WITH(mrg->strs[0], STR(" b"), "is not a pair");
+    WITH(mrg->strs[0], STR("~ ~"), "are not tokens");
+    WITH(mrg->strs[1], mrg->strs[0], "listed twice");
+    WITH(bos->v.u32, 1u << 20, "bos_token_id");
+    int32_t *types = malloc((size_t)typ->len * sizeof *types);
+    if (types == NULL) exit(1);
+    memcpy(types, typ->data, (size_t)typ->len * sizeof *types);
+    types[5] = 6;
+    WITH(typ->data, types, "type 6");
+    free(types);
+#undef WITH
+#undef STR
+    tc_tokenizer_t t;
+    arena_t tiny = arena_create(16384, "tiny");
+    CHECK(!tc_tok_load(&t, g, &tiny) && strstr(t.err, "arena exhausted") != NULL);
+    arena_destroy(&tiny);
+    CHECK(tc_tok_load(&t, g, &A));                  /* every edit was undone */
+}
+
+static void section_real(void)
+{
+    const char *path = getenv("TC_REAL_GGUF");
+    if (path == NULL || *path == '\0') {
+        printf("   \033[33mSKIP\033[0m real vocabulary: set TC_REAL_GGUF to a Llama-3 GGUF to run it\n");
+        return;
+    }
+    gguf_t g, fx;
+    tc_tokenizer_t t;
+    const bool opened = gguf_open(&g, path, &A);
+    CHECK(opened);                                  /* asked for, so required */
+    if (!opened) { fprintf(stderr, "  TC_REAL_GGUF: %s\n", g.err); return; }
+    const bool loaded = tc_tok_load(&t, &g, &A);
+    CHECK(loaded);
+    if (!loaded) { fprintf(stderr, "  TC_REAL_GGUF: %s\n", t.err); return; }
+    gguf_close(&g);                                 /* the tables are copies */
+    if (!gguf_open(&fx, FX_REAL, &A)) { fprintf(stderr, "  %s\n", fx.err); exit(1); }
+    CHECK_EQ_U(t.n_vocab, gguf_u64_or(&fx, "real.n_vocab", 0));
+    CHECK_EQ_U(t.n_merges, gguf_u64_or(&fx, "real.n_merges", 0));
+
+    const texts_t tx = texts(&fx, "plain");
+    const rows_t ids = rows(&fx, "plain.ids");
+    for (size_t i = 0; i < tx.n; i++)
+        CHECK(encode_matches(&t, tx.bytes + tx.off[i], (size_t)(tx.off[i + 1] - tx.off[i]),
+                             false, ids, i));
+    printf("   real vocabulary: %d tokens, %d merges; %zu texts, %d ids exact\n",
+           (int)t.n_vocab, (int)t.n_merges, tx.n, (int)ids.off[ids.rows]);
+
+    /* Do the merges reach every token from its bytes? Where they do not, the
+     * whole-piece rule changes the output, so the count says what it is worth. */
+    int unreached = 0, normal = 0;
+    int32_t buf[512];
+    for (int32_t id = 0; id < t.n_vocab; id++) {
+        size_t n;
+        const char *b = tc_tok_bytes(&t, id, &n);
+        if (tc_tok_is_special(&t, id) || n > 512) continue;
+        normal++;
+        unreached += !(tc_ref_bpe(&t, b, n, buf) == 1 && buf[0] == id);
+    }
+    printf("   real vocabulary: %d of %d normal tokens are not reached by the merges\n",
+           unreached, normal);
+    gguf_close(&fx);
+}
+
+int main(void)
+{
+    A = arena_create(256ull << 20, "tables");
+    S = arena_create(64ull << 20, "scratch");
+    CHECK(arena_ok(&A) && arena_ok(&S));
+
+    gguf_t g;
+    tc_tokenizer_t t;
+    if (!gguf_open(&g, FX_TINY, &A)) { fprintf(stderr, "  %s\n", g.err); return 1; }
+    const bool loaded = tc_tok_load(&t, &g, &A);
+    CHECK(loaded);
+    if (!loaded) { fprintf(stderr, "  %s\n", t.err); return 1; }
+
+    section_by_hand();
+    section_fixture(&t, &g);
+    section_contract(&t);
+    section_refusals(&g);
+    gguf_close(&g);
+    section_real();
+
+    arena_destroy(&A);
+    arena_destroy(&S);
+    TT_DONE();
+}

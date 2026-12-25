@@ -1,0 +1,113 @@
+/* tokenizer.h — byte-level BPE for the Llama-3 family, read from the GGUF.
+ *
+ * Text in, token ids out, and back. Three stages, and each one is checkable on
+ * its own (tests/test_tokenizer.c):
+ *
+ *   1. split    the text is cut into pieces by the "llama-bpe" pattern:
+ *
+ *        (?i:'s|'t|'re|'ve|'m|'ll|'d)      a contraction suffix
+ *        |[^\r\n\p{L}\p{N}]?\p{L}+         letters, one leading other allowed
+ *        |\p{N}{1,3}                       digits, at most three at a time
+ *        | ?[^\s\p{L}\p{N}]+[\r\n]*        everything else, a leading space
+ *        |\s*[\r\n]+                       whitespace up to its last newline
+ *        |\s+(?!\S)                        whitespace, less its last character
+ *        |\s+                              what is left
+ *
+ *      POSIX regex has no \p{L}, so the pattern is hand-written over the range
+ *      tables in unicode_tables.h (Unicode 13.0.0). Two known differences
+ *      from a current regex engine follow from those tables: a letter or digit
+ *      assigned after Unicode 13 is an "other" here, and U+001C..U+001F are
+ *      whitespace here and not there.
+ *
+ *   2. merge    each piece starts as its bytes, and the adjacent pair with the
+ *      lowest rank in the file's merge list is joined, leftmost first, until
+ *      no pair is in the list.
+ *
+ *   3. specials control tokens such as <|eot_id|> are recognised in the text
+ *      only when the caller asks. Text from outside is encoded with
+ *      parse_special = false, and then no spelling of it can produce one.
+ *
+ * Nothing about the vocabulary is assumed. Tokens, types, merges and the
+ * pre-tokenizer's name come from the file, and a file is refused, with a
+ * reason, when a key is missing, when it names another pre-tokenizer, or when
+ * its vocabulary cannot do what stage 2 needs: a byte without a token, a merge
+ * whose parts or result are not tokens, a token or merge listed twice.
+ */
+#ifndef TC_TOKENIZER_H
+#define TC_TOKENIZER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "arena.h"
+#include "gguf.h"
+
+/* Token types as the file stores them (tokenizer.ggml.token_type). */
+#define TC_TOK_NORMAL  1
+#define TC_TOK_CONTROL 3
+#define TC_TOK_USER    4
+
+typedef struct { uint32_t off, len; } tc_tok_span_t;
+typedef struct { int32_t left, right, rank, id; } tc_tok_merge_t;  /* id < 0: empty */
+
+typedef struct {
+    int32_t        n_vocab, n_merges;
+    unsigned char *bytes;           /* every token's raw bytes, concatenated  */
+    tc_tok_span_t *span;            /* [n_vocab] into bytes                   */
+    int32_t       *type;            /* [n_vocab]                              */
+    int32_t        byte_id[256];    /* the token that is exactly this byte    */
+
+    int32_t       *by_bytes;        /* open addressing: normal tokens; -1     */
+    uint32_t       by_bytes_mask;
+    tc_tok_merge_t *merges;         /* open addressing on (left, right)       */
+    uint32_t       merges_mask;
+    int32_t       *special;         /* control + user tokens, longest first   */
+    int32_t        n_special;
+
+    int32_t        bos, eos;        /* -1 when the file names none            */
+    int            add_bos;         /* the file's own flag; -1 when absent    */
+    char           err[256];
+} tc_tokenizer_t;
+
+/* Build the tables from an open file. Everything is allocated from `a` and
+ * copied out of the mapping, so the tokenizer does not need `g` afterwards.
+ * False with a reason in t->err. */
+bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a);
+
+typedef enum {
+    TC_TOK_OK = 0,
+    TC_TOK_BAD_UTF8,                /* the pattern is defined on code points  */
+    TC_TOK_NO_ROOM,                 /* `cap` ids were not enough              */
+    TC_TOK_NO_SCRATCH
+} tc_tok_status_t;
+
+const char *tc_tok_status_str(tc_tok_status_t s);
+
+/* Encode `len` bytes of UTF-8. A token is at least one byte, so cap = len is
+ * always enough. No BOS is added: whether one belongs there is the caller's
+ * decision, and t->add_bos says what the file has to say about it. On failure
+ * *n_out is 0 and out's contents are unspecified. */
+tc_tok_status_t tc_tok_encode(const tc_tokenizer_t *t, const char *text, size_t len,
+                              bool parse_special, int32_t *out, size_t cap,
+                              size_t *n_out, arena_t *scratch);
+
+/* The raw bytes of one token, not NUL-terminated and not necessarily whole
+ * UTF-8 characters. NULL with *len = 0 for an id outside the vocabulary. */
+const char *tc_tok_bytes(const tc_tokenizer_t *t, int32_t id, size_t *len);
+bool        tc_tok_is_special(const tc_tokenizer_t *t, int32_t id);
+
+/* The id of a special token by its exact spelling, or -1. */
+int32_t     tc_tok_special_id(const tc_tokenizer_t *t, const char *name);
+
+/* Stage 1 alone: the length in bytes of the first piece of the text, 0 when
+ * len is 0. The text must be valid UTF-8; tc_tok_encode checks that first. */
+size_t tc_tok_next_piece(const char *text, size_t len);
+
+/* Stage 2 alone, as its definition: scan every adjacent pair, join the one of
+ * lowest rank (leftmost on a tie), repeat. Quadratic, never optimized. `ids`
+ * must hold len entries; returns how many are used. tc_tok_encode does the
+ * same with a heap and is gated against this. */
+size_t tc_ref_bpe(const tc_tokenizer_t *t, const char *piece, size_t len, int32_t *ids);
+
+#endif /* TC_TOKENIZER_H */
