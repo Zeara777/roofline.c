@@ -7,7 +7,7 @@ CC      ?= cc
 # `make ASAN=1 test` followed by `make tools` linked ASAN objects without the
 # runtime and failed with a wall of undefined __asan_* symbols — a confusing
 # error for a mundane cause.
-BUILD   ?= build$(if $(ASAN),-asan)$(if $(TSAN),-tsan)$(if $(STRICT),-strict)
+BUILD   ?= build$(if $(X86),-x86$(filter-out -1,-$(X86)))$(if $(ASAN),-asan)$(if $(TSAN),-tsan)$(if $(STRICT),-strict)
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -27,8 +27,26 @@ else
   ARCH := -march=native
 endif
 
+# make X86=1     -> baseline x86-64: no AVX2, so every kernel is the scalar
+#                   fallback. make X86=avx2 -> AVX2 + FMA + F16C, the kernels of
+#                   src/*_avx2.h, whatever this CPU is. Both work on either
+#                   machine: on the M1 the binaries run under Rosetta 2, which is
+#                   a CORRECTNESS gate on a second ISA and never a measurement.
+ifdef X86
+  ifeq ($(X86),1)
+    ARCH := -march=x86-64
+  else ifeq ($(X86),avx2)
+    ARCH := -march=x86-64 -mavx2 -mfma -mf16c
+  else
+    $(error X86 is 1 (baseline, the scalar fallback) or avx2, not '$(X86)')
+  endif
+  ifeq ($(UNAME_S),Darwin)
+    ARCH += -arch x86_64
+  endif
+endif
+
 CFLAGS  := $(CSTD) $(WARN) $(OPT) $(ARCH) -Isrc -MMD -MP
-LDFLAGS :=
+LDFLAGS := $(if $(X86),$(filter-out -m%,$(ARCH)))
 LDLIBS  := -lm
 
 # make STRICT=1  -> the full conversion-warning firehose. Worth running before commits.
@@ -65,8 +83,10 @@ TOOLS    := $(BUILD)/tc-inspect $(BUILD)/tc-bandwidth $(BUILD)/tc-encode \
 # flag rather than a dependency. Darwin's clang warns that -pthread is unused.
 # The library itself threads now (src/pool.c), so the flag is global rather
 # than per-tool.
+# glibc hides MAP_ANON, mkstemp and clock_gettime under -std=c11 unless a
+# feature macro asks for them, and not every file that uses one asks.
 ifneq ($(UNAME_S),Darwin)
-  CFLAGS  += -pthread
+  CFLAGS  += -pthread -D_DEFAULT_SOURCE
   LDFLAGS += -pthread
 endif
 
@@ -101,14 +121,15 @@ $(BUILD)/tc-bandwidth: $(BUILD)/tools/tc_bandwidth.o
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 # The bandwidth every tc-inspect ceiling divides by. Refuses a sanitizer build:
-# under a sanitizer it would measure the sanitizer.
-SANITIZED := $(or $(ASAN),$(TSAN))
+# under a sanitizer it would measure the sanitizer. So does a translated build
+# on the M1: it would measure Rosetta.
+NOT_A_MEASUREMENT := $(if $(ASAN)$(TSAN),a sanitizer,$(if $(X86),$(if $(filter Darwin,$(UNAME_S)),Rosetta)))
 bandwidth: $(BUILD)/tc-bandwidth
-	@$(if $(SANITIZED),echo "refusing: under a sanitizer this measures the sanitizer" >&2; exit 1,./$<)
+	@$(if $(NOT_A_MEASUREMENT),echo "refusing: this build would measure $(NOT_A_MEASUREMENT)" >&2; exit 1,./$<)
 
 # The other roof. Same refusal.
 flops: $(BUILD)/tc-flops
-	@$(if $(SANITIZED),echo "refusing: under a sanitizer this measures the sanitizer" >&2; exit 1,./$<)
+	@$(if $(NOT_A_MEASUREMENT),echo "refusing: this build would measure $(NOT_A_MEASUREMENT)" >&2; exit 1,./$<)
 
 $(BUILD)/test_%: $(BUILD)/tests/test_%.o $(LIB_OBJ)
 	@mkdir -p $(@D)
