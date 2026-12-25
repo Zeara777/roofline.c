@@ -12,6 +12,10 @@
  * a pool of any size is memcmp-identical to the result on none, and
  * test_gemm gates exactly that.
  *
+ * NEON (gemm.c) and AVX2 + FMA (gemm_avx2.h) have written kernels; the two
+ * reduce over different lane counts, so their bits differ from each other, and
+ * each is gated against the reference on its own.
+ *
  * On an ISA without a written kernel these delegate to the reference. That is
  * deliberate: a "portable optimized" path nobody has measured would be a
  * claim, and this repository only ships measurements. The pool is unused

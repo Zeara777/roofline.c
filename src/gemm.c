@@ -32,11 +32,23 @@ static bool qlinear_prologue(float *y, const void *W, ggml_type_t wt,
     return true;
 }
 
-#if defined(__ARM_NEON)
+/* The ISAs with a written kernel. Each supplies the same primitives — dot_k,
+ * the register tile, and a decode and a dot per block format — and everything
+ * built on them below is one body. NEON's are in this file; AVX2's in
+ * gemm_avx2.h. F16C is asked for by name because the block scales need it;
+ * every CPU with AVX2 and FMA has it. */
+#if defined(__ARM_NEON) || (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__))
+
+#if !defined(__ARM_NEON)
+#include "gemm_avx2.h"
+#else
 
 #include <arm_neon.h>
 #include <stddef.h>
 #include <string.h>
+
+/* Rows of A per tile. */
+#define TILE_M 4
 
 /* Dot product of two contiguous K-vectors — the edge kernel, for the rows and
  * columns a 4x4 tile does not cover. Four accumulators so the FMA pipeline is
@@ -116,18 +128,38 @@ static void tile_4x4(float *C, size_t ldc,
     C[3 * ldc + 0] = r30; C[3 * ldc + 1] = r31; C[3 * ldc + 2] = r32; C[3 * ldc + 3] = r33;
 }
 
+/* TILE_M contiguous rows of A against a 4-row panel: what the chunks call. */
+static inline void tile_rows(float *C, size_t ldc, const float *a,
+                             const float *b0, const float *b1,
+                             const float *b2, const float *b3, size_t K)
+{
+    tile_4x4(C, ldc, a, a + K, a + 2 * K, a + 3 * K, b0, b1, b2, b3, K);
+}
+
+#endif /* __ARM_NEON */
+
+/* How many of M rows the tile covers; dot_k takes the rest. None below four,
+ * whatever TILE_M is: that is where the quantized kernel stops decoding panels
+ * (tc_linear_q_scratch_floats), and with the same rule here a row of x meets
+ * the same reduction order in both kernels, which is what makes their bits
+ * comparable. */
+static size_t tiled_rows(size_t M)
+{
+    return M < 4 ? 0 : M - M % TILE_M;
+}
+
 typedef struct {
     float       *C;
     const float *A, *B, *bias;      /* bias may be NULL                      */
     size_t       M, N, K;
-    size_t       M4, N4;            /* rounded down to the tile              */
+    size_t       Mt, N4;            /* rows the tile covers; whole panels    */
     size_t       n_panels;          /* N4 / 4                                */
 } gemm_job_t;
 
 /* One chunk is one 4-column panel of B swept against all of A — or, for the
  * last chunk when N % 4 != 0, the 1..3 tail columns. Chunks partition the
  * COLUMNS of C, so every output element is written by exactly one chunk, in
- * tile_4x4's or dot_k's fixed reduction order; which thread ran the chunk
+ * the tile's or dot_k's fixed reduction order; which thread ran the chunk
  * cannot change a bit.
  *
  * B-panel outer, as before threading: a 4-row panel of B (16 KiB at K=1024)
@@ -144,7 +176,7 @@ static void gemm_chunk(void *ctx, int chunk, int tid)
 {
     (void)tid;
     const gemm_job_t *j = ctx;
-    const size_t Ms = j->M, Ns = j->N, Ks = j->K, M4 = j->M4;
+    const size_t Ms = j->M, Ns = j->N, Ks = j->K, Mt = j->Mt;
     const float *A = j->A, *B = j->B, *bias = j->bias;
     float *C = j->C;
 
@@ -152,12 +184,9 @@ static void gemm_chunk(void *ctx, int chunk, int tid)
         const size_t n0 = (size_t)chunk * 4;
         const float *b0 = B + (n0 + 0) * Ks, *b1 = B + (n0 + 1) * Ks,
                     *b2 = B + (n0 + 2) * Ks, *b3 = B + (n0 + 3) * Ks;
-        for (size_t m0 = 0; m0 < M4; m0 += 4)
-            tile_4x4(C + m0 * Ns + n0, Ns,
-                     A + (m0 + 0) * Ks, A + (m0 + 1) * Ks,
-                     A + (m0 + 2) * Ks, A + (m0 + 3) * Ks,
-                     b0, b1, b2, b3, Ks);
-        for (size_t m = M4; m < Ms; m++) {
+        for (size_t m0 = 0; m0 < Mt; m0 += TILE_M)
+            tile_rows(C + m0 * Ns + n0, Ns, A + m0 * Ks, b0, b1, b2, b3, Ks);
+        for (size_t m = Mt; m < Ms; m++) {
             const float *a = A + m * Ks;
             float *c = C + m * Ns + n0;
             c[0] = dot_k(a, b0, Ks);
@@ -194,7 +223,7 @@ static void gemm_bt(float *C, const float *A, const float *B, const float *bias,
     gemm_job_t j;
     j.C = C; j.A = A; j.B = B; j.bias = bias;
     j.M = (size_t)M; j.N = (size_t)N; j.K = (size_t)K;
-    j.M4 = j.M & ~(size_t)3;
+    j.Mt = tiled_rows(j.M);
     j.N4 = j.N & ~(size_t)3;
     j.n_panels = j.N4 / 4;
     const int n_chunks = (int)j.n_panels + (j.N4 != j.N ? 1 : 0);
@@ -226,9 +255,10 @@ void tc_linear(float *y, const float *x, const float *W, const float *bias,
 /* ---- quantized weights ---------------------------------------------------
  *
  * Each format has two primitives: decode a row into fp32 (the panel path)
- * and dot a row against x without storing it (the GEMV path).
- *
- * Q8_0: { f16 d; int8 qs[32]; }, w = d * q. Decoded four lanes at a time:
+ * and dot a row against x without storing it (the GEMV path). NEON's: */
+#if defined(__ARM_NEON)
+
+/* Q8_0: { f16 d; int8 qs[32]; }, w = d * q. Decoded four lanes at a time:
  * int8 -> int16 -> int32 -> fp32, times d. Both conversions are exact and so
  * is the product (quant.h), so each lane holds exactly the weight dequant.c
  * would have written to memory — which is what lets these functions follow
@@ -484,6 +514,8 @@ static float q6_k_dot(const float *a, const unsigned char *row, size_t K)
     return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
 }
 
+#endif /* __ARM_NEON */
+
 typedef void  (*q_decode_fn)(float *dst, const unsigned char *row, size_t K);
 typedef float (*q_dot_fn)(const float *a, const unsigned char *row, size_t K);
 
@@ -491,8 +523,8 @@ typedef struct {
     float               *y;
     const float         *x, *bias;          /* bias may be NULL              */
     const unsigned char *W;
-    float               *scratch;           /* 4*K per thread, when M4 > 0   */
-    size_t               M, N, K, M4, N4;
+    float               *scratch;           /* 4*K per thread, when Mt > 0   */
+    size_t               M, N, K, Mt, N4;
     size_t               row_bytes;
     size_t               n_panels;          /* N4 / 4                        */
     size_t               ppc;               /* panels per chunk              */
@@ -505,26 +537,23 @@ typedef struct {
  * four rows decoded first (M >= 4) or straight off the blocks (M < 4). */
 static void qlin_panel(const qlin_job_t *j, size_t n0, int tid)
 {
-    const size_t Ms = j->M, Ns = j->N, Ks = j->K, M4 = j->M4;
+    const size_t Ms = j->M, Ns = j->N, Ks = j->K, Mt = j->Mt;
     const float *X = j->x;
     float *Y = j->y;
     const unsigned char *w0 = j->W + (n0 + 0) * j->row_bytes,
                         *w1 = j->W + (n0 + 1) * j->row_bytes,
                         *w2 = j->W + (n0 + 2) * j->row_bytes,
                         *w3 = j->W + (n0 + 3) * j->row_bytes;
-    if (M4 > 0) {
+    if (Mt > 0) {
         float *b0 = j->scratch + (size_t)tid * 4 * Ks;
         float *b1 = b0 + Ks, *b2 = b1 + Ks, *b3 = b2 + Ks;
         j->decode_row(b0, w0, Ks);
         j->decode_row(b1, w1, Ks);
         j->decode_row(b2, w2, Ks);
         j->decode_row(b3, w3, Ks);
-        for (size_t m0 = 0; m0 < M4; m0 += 4)
-            tile_4x4(Y + m0 * Ns + n0, Ns,
-                     X + (m0 + 0) * Ks, X + (m0 + 1) * Ks,
-                     X + (m0 + 2) * Ks, X + (m0 + 3) * Ks,
-                     b0, b1, b2, b3, Ks);
-        for (size_t m = M4; m < Ms; m++) {
+        for (size_t m0 = 0; m0 < Mt; m0 += TILE_M)
+            tile_rows(Y + m0 * Ns + n0, Ns, X + m0 * Ks, b0, b1, b2, b3, Ks);
+        for (size_t m = Mt; m < Ms; m++) {
             const float *a = X + m * Ks;
             float *c = Y + m * Ns + n0;
             c[0] = dot_k(a, b0, Ks);
@@ -593,14 +622,14 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     j.W = (const unsigned char *)W;
     j.scratch = scratch;
     j.M = (size_t)M; j.N = (size_t)N; j.K = (size_t)K;
-    j.M4 = j.M & ~(size_t)3;
+    j.Mt = tiled_rows(j.M);
     j.N4 = j.N & ~(size_t)3;
     j.row_bytes = tc_quant_row_bytes(wt, K);
     j.n_panels = j.N4 / 4;
     /* A GEMV panel is ~1 us of work at K = 4096; eight of them per claim keep
      * the atomic well under the work. With M >= 4 a panel is M times longer
      * and one per claim is gemm_chunk's choice. Neither changes a bit. */
-    j.ppc = j.M4 > 0 ? 1 : 8;
+    j.ppc = j.Mt > 0 ? 1 : 8;
     j.n_panel_chunks = (j.n_panels + j.ppc - 1) / j.ppc;
     const int n_chunks = (int)j.n_panel_chunks + (j.N4 != j.N ? 1 : 0);
     tc_pool_run(pool, qlin_chunk, &j, n_chunks);
@@ -641,4 +670,4 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
 }
 
-#endif /* __ARM_NEON */
+#endif /* an ISA with a kernel */
