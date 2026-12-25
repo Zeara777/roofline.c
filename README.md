@@ -563,6 +563,23 @@ reference. The tokenizer of the model's own library was not run here, so
 agreement with it is **not verified**. An engine whose tables are of another
 Unicode version will class the code points assigned in between differently.
 
+One other engine was asked, once, on 2026-12-25 (MEASURED in a working session;
+the harness is not in this repository): a llama.cpp server build, over 8,351
+texts chosen to be dense in the doubtful characters, on the fixture vocabulary
+and on the real one. Three differences came out of it, and every text that
+differed has one of them:
+
+- U+001C to U+001F and the Unicode 14 and 15 letters and numbers. That was the
+  old table, and the table above removes it.
+- Code points first assigned in Unicode 16.0 and 17.0: 8,946 letters and 93
+  numbers. That build classes them as "other"; its tables stop at 15.1 (inferred
+  from which code points it knows). This table follows the `regex` package, so
+  the two engines split a text with such a character differently: 121 of the
+  8,351 texts. Which side the original tokenizer takes is not known here.
+- User-defined tokens (type 4). This tokenizer recognises them in text only when
+  the caller asks for special tokens; that build recognises them always. A
+  Llama-3.1 vocabulary has none, the fixture's has some. **Open.**
+
 **`lm_ops.c`** — the reference ops the family needs beyond `ops.c`: RMSNorm,
 SwiGLU, rotary embedding, and causal grouped-query attention over a key/value
 store. Causality is not a mask: a query is handed only the keys it may see.
@@ -595,8 +612,19 @@ repository, so a shared misreading of the format would pass. Three things were
 checked on a real Llama-3.1-8B file instead, without running it (`TC_REAL_GGUF`):
 all its keys and all 292 tensors are the ones the loader expects, the size of its
 q rows follows the adjacent-pair rotary layout, and its `rope_freqs` table is the
-published Llama 3.1 rule applied as a divisor. That file does not load yet: part
-of it is Q6_K, which has no kernel here. **No real model has been run.**
+published Llama 3.1 rule applied as a divisor. The loader accepts that file,
+Q6_K included (`test_lm` prints `real checkpoint: loads`), and no forward has
+been run on it. **No real model has been run.**
+
+The same fixture model was also given once to a llama.cpp server build on its
+fp32 path (MEASURED on 2026-12-25 in a working session; the harness is not in
+this repository, so this is a measurement and not a gate). Over 39 prompts of 1
+to 256 tokens and ten greedy runs of 32 tokens, the largest difference in
+log-probability over the whole vocabulary was 3.8e-5, and the greedy token was
+the same at every one of 359 positions. Against a float64 torch forward the two
+engines were 2.3e-5 and 2.9e-5 away. With flash attention switched on, that
+server is 3.8e-2 to 5.7e-2 away from both, so the comparison holds only for its
+fp32 path. A random-weight model of width 64 says nothing about a real one.
 
 **`sampler.c`** — logits to one token. Greedy at temperature 0, the lowest id on
 a tie. Otherwise temperature first, then the shortest most-likely prefix whose
@@ -619,7 +647,10 @@ random-weight model, all complete.
 decode rates, the context used, KV-cache bytes per token and peak resident memory
 go to stderr. The prompt is used as given: applying a chat template is the
 caller's job. If the file does not say whether a BOS token belongs in front, the
-tool asks for `--bos` or `--no-bos` instead of guessing.
+tool asks for `--bos` or `--no-bos` instead of guessing. It stops at the file's
+`eos_token_id` and at no other token: a file that also names an end-of-turn or
+end-of-message token (Llama 3.1 has both) runs past them to the token limit.
+**Open.**
 
 ```sh
 ./build/tc-generate model.gguf "The reef is" --bos --tokens=64
@@ -690,7 +721,11 @@ just did, peak resident memory included.
 - [x] A static KV cache, prefill and decode split and timed apart
 - [x] A sampler: greedy, then temperature and top-p from a fixed seed
 - [x] Constrained output: a mask that holds generation to one complete JSON object
-- [ ] **Gate still open:** the same logits from an independent engine
+- [ ] **Gate still open:** the same logits from an independent engine, as a
+      check that can be run again. Measured once by hand on the tiny fixture
+      (2026-12-25, see the language-model path); nothing on a real model
+- [ ] Recognise user-defined tokens (type 4) in text without being asked, and
+      stop `tc-generate` at every end-of-generation token the file names
 
 ## Licence and attribution
 
