@@ -37,6 +37,8 @@ make test       # just the tests
 make STRICT=1   # add -Wconversion -Wsign-conversion -Wdouble-promotion
 make ASAN=1     # address + UB sanitizers (use for tests, never benchmarks)
 make TSAN=1 test # ThreadSanitizer: the gate for the pool and the kernels on it
+make X86=1      # baseline x86-64: the scalar fallbacks (Rosetta 2 on an M1)
+make X86=avx2   # x86-64 with the AVX2 + FMA kernels; correctness only there
 make bandwidth  # measure memory bandwidth, the roofline's denominator
 make disk       # just the disk guard
 ```
@@ -211,7 +213,10 @@ reruns, and the same bits on pools of 2, 3 and 8 threads), tolerances ~10x the
 measured reassociation error. The reduction order of each output element is a
 fixed function of (M, N, K), so threading partitions 4-column panels of C,
 never K, and the bits cannot depend on thread count — `memcmp` is the gate,
-not a tolerance. The ViT forward's matmuls run through it: `test_vit` went from
+not a tolerance. On x86 with AVX2 + FMA the tile is 3x4 (`gemm_avx2.h`), as
+`tc_mha`'s and `tc_linear_q`'s kernels have AVX2 forms, all under the same gates —
+run so far only under Rosetta 2 and never timed: [`docs/X86_PORT.md`](docs/X86_PORT.md).
+The ViT forward's matmuls run through it: `test_vit` went from
 67.5 s of user time to 2.8 s, the embedding norm moved in the 8th significant
 digit, and the cosine against PyTorch did not move at all (0.999999919). On an
 ISA without a written kernel it delegates to the reference — a "portable
@@ -540,6 +545,10 @@ round-trips the format through two independent implementations.
       same definition, kernel and gates, its reading checked on real Llama
       superblocks; every weight type in such a file now has a kernel
 - [ ] Q6_K's `tc-flops` lines on a quiet machine
+- [x] AVX2 + FMA kernels for the GEMM, attention and the three block formats, gated
+      against the reference under Rosetta 2
+- [ ] The Linux x86 box: build there, run the gates, measure its two roofs; then a
+      VNNI path, which is a different op (`docs/X86_PORT.md`)
 - [ ] Q4_K GEMV past its decode: integer dot products against per-block
       quantized activations — a different op, with its own accuracy gate
 - [ ] Wire `tc_linear_q` into a forward (a quantized ViT export, or the LM path)

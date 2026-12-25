@@ -47,6 +47,8 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
 #endif
 
 #include "arena.h"
@@ -78,15 +80,25 @@ static const char *rst(void)  { return g_color ? RST  : ""; }
 #define TC_BW_M1_GBS 62.0
 
 #define MAX_THREADS  64
-#define NACC         16    /* independent chains; enough to cover FMA latency  */
 #define UNROLL       8     /* iterations per inner step, to amortize the loop  */
 
 /* Flops per inner iteration: NACC fused multiply-adds, each on VW lanes,
  * each counting as two operations. */
 #if defined(__ARM_NEON)
 #define VW 4
+#define NACC 16            /* independent chains; enough to cover FMA latency  */
+#define SIMD_NAME "NEON"
+#define GEMM_NAME "NEON 4x4 tile"
+#elif defined(__AVX2__) && defined(__FMA__)
+#define VW 8
+#define NACC 12            /* with x and y, 14 of the 16 ymm registers; two
+                              ports at 4-5 cycles need 8-10 chains (DERIVED)   */
+#define SIMD_NAME "AVX2"
+#define GEMM_NAME "AVX2 3x4 tile"
 #else
 #define VW 1
+#define NACC 16
+#define GEMM_NAME "no SIMD kernel on this ISA: the reference again"
 #endif
 #define FLOPS_PER_ITER ((double)NACC * (double)VW * 2.0)
 
@@ -133,6 +145,18 @@ static double fma_chain(unsigned long iters)
     for (int i = 1; i < NACC; i++) s = vaddq_f32(s, acc[i]);
     return (double)(vgetq_lane_f32(s, 0) + vgetq_lane_f32(s, 1) +
                     vgetq_lane_f32(s, 2) + vgetq_lane_f32(s, 3));
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc[NACC], x = _mm256_set1_ps(1.0000001f), y = _mm256_set1_ps(1e-8f);
+    for (int i = 0; i < NACC; i++) acc[i] = _mm256_set1_ps((float)i * 1e-3f);
+    for (unsigned long it = 0; it < iters; it++)
+        for (int i = 0; i < NACC; i++) acc[i] = _mm256_fmadd_ps(x, y, acc[i]);
+    __m256 s = acc[0];
+    for (int i = 1; i < NACC; i++) s = _mm256_add_ps(s, acc[i]);
+    float lanes[8];
+    _mm256_storeu_ps(lanes, s);
+    double r = 0.0;
+    for (int i = 0; i < 8; i++) r += (double)lanes[i];
+    return r;
 #else
     float acc[NACC], x = 1.0000001f, y = 1e-8f;
     for (int i = 0; i < NACC; i++) acc[i] = (float)i * 1e-3f;
@@ -525,8 +549,8 @@ int main(int argc, char **argv)
     printf("%stc-flops%s  %s", bold(), rst(), cpu);
     if (split[0] != 0) printf(" · %d P + %d E cores", split[0], split[1]);
     printf("\n  fp32 FMA, %d independent chains", NACC);
-#if defined(__ARM_NEON)
-    printf(", NEON %d-wide\n", VW);
+#if defined(SIMD_NAME)
+    printf(", " SIMD_NAME " %d-wide\n", VW);
 #else
     printf(", no SIMD intrinsics on this ISA — this is a SCALAR figure\n");
 #endif
@@ -617,7 +641,7 @@ int main(int argc, char **argv)
             double g = flops / el / 1e9;
             if (g > bestf) bestf = g;
         }
-        printf("\n  %stc_gemm — stage 02, NEON 4x4 tile, one thread%s\n", bold(), rst());
+        printf("\n  %stc_gemm — stage 02, " GEMM_NAME ", one thread%s\n", bold(), rst());
         printf("    [%d,%d] x [%d,%d]^T   %8.2f GFLOP/s   %s%.1f%% of 1-thread peak, "
                "%.1fx the reference%s\n",
                M, K, N, K, bestf, dim(), 100.0 * bestf / one, bestf / best, rst());
