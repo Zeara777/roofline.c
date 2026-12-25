@@ -41,7 +41,9 @@
 # it only below Python 3.11.
 #
 # MEASURED after the move: ops.gguf, image.gguf and photo.ppm regenerate
-# byte-equal, and the open_clip cross-check is exact.
+# byte-equal, and the open_clip cross-check is exact. A real export of the
+# pinned checkpoint (2026-12-25) gives the f32 file and both fixture files
+# byte-equal to the ones the Python 3.10 .venv wrote, and the same f16 tensors.
 #
 # MEASURED, and NOT covered by a fixture: Pillow 13 resizes in another pass
 # order than 12.3 when a portrait taller than 2:1 is scaled down. On 400
