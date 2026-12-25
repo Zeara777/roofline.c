@@ -6,7 +6,7 @@
 
 bool tc_quant_supported(ggml_type_t t)
 {
-    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K;
+    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K;
 }
 
 size_t tc_quant_row_bytes(ggml_type_t t, int K)
@@ -55,6 +55,26 @@ static float q4_k_weight(const unsigned char *row, size_t k)
     return d1 * (float)q - m1;
 }
 
+/* Q6_K: superblock k / 256 at 210 bytes each, d in its last two. Weight
+ * j = k % 256 is in half h = j / 128, at i = j % 128, part p = i / 32, lane
+ * l = i % 32; quant.h tabulates which nibble and which bit pair that is. The
+ * stored code is q + 32. w = (d * sc) * q, exact. */
+static float q6_k_weight(const unsigned char *row, size_t k)
+{
+    const unsigned char *blk = row + (k / TC_Q6_K_QK) * TC_Q6_K_BYTES;
+    const size_t j = k % TC_Q6_K_QK, h = j / 128, i = j % 128, p = i / 32, l = i % 32;
+    const unsigned char *ql = blk, *qh = blk + 128;
+    const signed char *scales = (const signed char *)(blk + 192);
+    uint16_t d16;
+    memcpy(&d16, blk + 208, sizeof d16);
+    const unsigned char lb = ql[64 * h + 32 * (p & 1) + l];
+    const unsigned lo = p < 2 ? (lb & 15u) : (unsigned)(lb >> 4);
+    const unsigned hi = ((unsigned)qh[32 * h + l] >> (2 * p)) & 3u;
+    const int q = (int)(lo | (hi << 4)) - 32;
+    const float d1 = tc_f16_to_f32(d16) * (float)scales[j / 16];
+    return d1 * (float)q;
+}
+
 typedef float (*weight_fn)(const unsigned char *row, size_t k);
 
 bool tc_ref_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
@@ -64,7 +84,13 @@ bool tc_ref_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     const size_t row_bytes = tc_quant_row_bytes(wt, K);
     if (row_bytes == 0 && K != 0) return false;      /* K is not whole blocks */
 
-    weight_fn weight = wt == GGML_TYPE_Q8_0 ? q8_0_weight : q4_k_weight;
+    weight_fn weight;
+    switch (wt) {
+    case GGML_TYPE_Q8_0: weight = q8_0_weight; break;
+    case GGML_TYPE_Q4_K: weight = q4_k_weight; break;
+    case GGML_TYPE_Q6_K: weight = q6_k_weight; break;
+    default:             return false;   /* unreachable: refused above */
+    }
 
     /* tc_ref_gemm's loop, with B[n,k] replaced by the decoded weight: the same
      * fp32 accumulator, the same sequential k order, the bias after. Indices

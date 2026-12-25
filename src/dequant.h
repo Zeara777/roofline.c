@@ -2,7 +2,7 @@
  *
  * Weights arrive in whatever type the file stores. The reference kernels take
  * fp32. This is the seam between them: F32, F16, and the block types that have
- * a kernel in quant.h (Q8_0, Q4_K), with one signature.
+ * a kernel in quant.h (Q8_0, Q4_K, Q6_K), with one signature.
  *
  * For a block type this is NOT the forward's path — the quantized kernels read
  * the blocks in place (quant.h). It is the other half of their gate: "convert

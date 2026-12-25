@@ -18,12 +18,19 @@
  *
  *   Q8_0   w = d * q                        d f16, q int8
  *   Q4_K   w = (d * sc) * q - (dmin * m)    d, dmin f16; sc, m 6-bit; q 4-bit
+ *   Q6_K   w = (d * sc) * q                 d f16; sc int8; q 6-bit, -32 .. 31
  *
  * Every one of those products is EXACT in fp32 (an f16 significand has 11
  * bits, so d * q needs at most 11 + 8 = 19 of fp32's 24, and Q4_K's chain
  * at most 11 + 6 + 4 = 21), and the only rounding in a Q4_K weight is its one
- * subtraction. So each weight has exactly one fp32 value, whatever order the
- * scales are applied in and whether the compiler fuses a multiply-add. The
+ * subtraction. Q6_K comes closest to the edge and stays inside it: an int8
+ * scale has at most 7 significant bits (-128 has one) and q at most 5 (-32
+ * has one, 31 has five), so the chain needs at most 11 + 7 + 5 = 23. A
+ * Q6_K weight does not round at all.
+ * So each weight has exactly one fp32 value, whatever order the
+ * scales are applied in and whether the compiler fuses a multiply-add (the
+ * one thing the order can move is the sign of a zero weight, which no sum
+ * that starts at +0 can show; every reader here uses ggml's order). The
  * reference below decodes each weight in place and accumulates in
  * tc_ref_gemm's sequential order: the same products, added in the same order,
  * as "dequantize, then tc_ref_linear". What is NOT fixed by the source is
@@ -36,8 +43,7 @@
  * optimized kernel is checked against this, never the other way round.
  *
  * Fail loudly on the unknown. Only the types named in tc_quant_supported()
- * have a definition here; everything else — Q6_K, the other half of a Q4_K_M
- * file, included — is refused with
+ * have a definition here; everything else is refused with
  * `false` and y untouched, never approximated. So is a row length that is not
  * a whole number of blocks: ggml never writes one (a block cannot straddle two
  * rows), and the loader refuses such a file (gguf.c), but the kernel does not
@@ -67,11 +73,25 @@
  *         64g .. 64g+63) gives sub-block 2g its LOW nibbles and sub-block
  *         2g+1 its HIGH nibbles, byte i serving weights 64g+i and 64g+32+i.
  *         w = (d * sc) * q - (dmin * m).
+ *
+ *   Q6_K  { u8 ql[128]; u8 qh[64]; int8 scales[16]; f16 d; }    210 bytes
+ *         256 weights in 16 sub-blocks of 16, scales[s] for sub-block s; no
+ *         mins. Note the f16 comes LAST. q is stored as q + 32 in 6 bits: the
+ *         low four in ql, the top two in qh. Each half h (weights 128h ..
+ *         128h+127) has ql + 64h and qh + 32h to itself; in it, weight
+ *         i = 32p + l (p = 0 .. 3, l = 0 .. 31) is
+ *           low 4 bits:  ql[64h + 32(p & 1) + l], the LOW nibble for p < 2,
+ *                        the HIGH nibble for p >= 2
+ *           top 2 bits:  qh[32h + l] >> 2p
+ *         so one qh byte serves four weights 32 apart, not four neighbours.
+ *         w = (d * sc) * q.
  */
 #define TC_Q8_0_QK      32
 #define TC_Q8_0_BYTES   34
 #define TC_Q4_K_QK     256
 #define TC_Q4_K_BYTES  144
+#define TC_Q6_K_QK     256
+#define TC_Q6_K_BYTES  210
 
 /* Sub-block s's 6-bit scale and min from a Q4_K block's scales[12], exactly as
  * tabulated above. Shared by the reference, dequant.c and the NEON kernel:
@@ -90,7 +110,7 @@ static inline void tc_q4_k_scale_min(const unsigned char *scales, unsigned s,
     }
 }
 
-/* True for the block types that have a kernel: Q8_0 and Q4_K. */
+/* True for the block types that have a kernel: Q8_0, Q4_K and Q6_K. */
 bool tc_quant_supported(ggml_type_t t);
 
 /* Bytes in one row of K weights of type t. 0 when the type has no kernel, K is

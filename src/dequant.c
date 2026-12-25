@@ -104,6 +104,38 @@ bool tc_dequant(float *dst, const void *src, size_t n, ggml_type_t t)
         return true;
     }
 
+    case GGML_TYPE_Q6_K: {
+        /* 210-byte superblocks of 256 weights; the layout is tabulated in
+         * quant.h. Half by half, as ggml writes it out: 32 lanes at a time,
+         * each lane giving the four weights l, l + 32, l + 64 and l + 96 that
+         * share the byte qh[l]. No min and no rounding. */
+        if (n % 256u != 0) return false;
+        const unsigned char *p = (const unsigned char *)src;
+        float *o = dst;
+        for (size_t b = 0; b < n / 256u; b++, p += 210) {
+            uint16_t h;
+            memcpy(&h, p + 208, sizeof h);
+            const float d = tc_f16_to_f32(h);
+            const unsigned char *ql = p, *qh = p + 128;
+            const signed char *sc = (const signed char *)(p + 192);
+            for (unsigned half = 0; half < 2; half++, ql += 64, qh += 32, sc += 8, o += 128) {
+                for (size_t l = 0; l < 32u; l++) {
+                    const size_t s = l / 16u;
+                    const unsigned top = qh[l];
+                    const int q0 = (int)((ql[l]       & 15u) | ((top & 3u) << 4)) - 32;
+                    const int q1 = (int)((ql[l + 32u] & 15u) | (((top >> 2) & 3u) << 4)) - 32;
+                    const int q2 = (int)((unsigned)(ql[l]       >> 4) | (((top >> 4) & 3u) << 4)) - 32;
+                    const int q3 = (int)((unsigned)(ql[l + 32u] >> 4) | ((top >> 6) << 4)) - 32;
+                    o[l]       = d * (float)sc[s]      * (float)q0;
+                    o[l + 32u] = d * (float)sc[s + 2u] * (float)q1;
+                    o[l + 64u] = d * (float)sc[s + 4u] * (float)q2;
+                    o[l + 96u] = d * (float)sc[s + 6u] * (float)q3;
+                }
+            }
+        }
+        return true;
+    }
+
     default:
         /* Everything else, the other quantized types included, has no
          * conversion. Refused, never approximated. */

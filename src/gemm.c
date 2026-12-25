@@ -502,6 +502,8 @@ bool tc_linear_q(float *y, const float *x, const void *W, ggml_type_t wt,
     if (!qlinear_prologue(y, W, wt, bias, M, N, K, scratch, tc_pool_size(pool), &done))
         return false;
     if (done || M == 0 || N == 0) return true;
+    /* Q6_K has a definition and no NEON kernel yet: run the definition. */
+    if (wt == GGML_TYPE_Q6_K) return tc_ref_linear_q(y, x, W, wt, bias, M, N, K);
     qlin_job_t j;
     switch (wt) {
     case GGML_TYPE_Q8_0: j.decode_row = q8_0_decode_row; j.dot = q8_0_dot; break;

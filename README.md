@@ -306,14 +306,14 @@ on.
 
 **`dequant.c`** — the seam between whatever type a file stores and the fp32 the
 kernels take. F32 is a pointer into the mapping and costs nothing; F16 is
-converted once into the arena. Q8_0 converts here too, but for a block type
+converted once into the arena. Q8_0, Q4_K and Q6_K convert here too, but for a block type
 this is not the forward's path — converting a whole tensor costs `params × 4`
 bytes whatever it was stored as, which is the entire memory win thrown away.
 It is the other half of the quantized kernels' gate.
 
 **`quant.c`** — the definition of a quantized linear: `tc_ref_linear_q`, a
-Q8_0 or Q4_K weight matrix times fp32 activations, reading the 34- or 144-byte
-blocks in place — one weight decoded per multiply, element-indexed so it reads
+Q8_0, Q4_K or Q6_K weight matrix times fp32 activations, reading the 34-, 144- or
+210-byte blocks in place — one weight decoded per multiply, element-indexed so it reads
 like the format description. Every Q8_0 weight is exact in fp32 (an f16 scale times an int8 is
 at most 19 significant bits), so the reference computes exactly the products
 "dequantize, then `tc_ref_linear`" computes, in the same order. It is still not
@@ -340,6 +340,21 @@ with sd 0.024–0.027, and all 24,576 of their superblocks carry the fingerprint
 ggml's quantizer leaves: the largest of the eight scale codes is exactly 63,
 because it stores d as the largest scale over 63. A misread of the high bits
 would leave that true in ~12% of them.
+
+Q6_K — the other type in a Q4_K_M file: `attn_v`, `ffn_down`, `output` — has no
+mins and no packed scales, and hides its trap in the codes instead: q is six
+bits, the low four in one array and the top two in another, where one byte
+serves four weights 32 apart. Its weight, `(d·sc)·q`, needs at most
+11 + 7 + 5 = 23 of fp32's 24 bits, so it never rounds — checked exhaustively
+over one binade of d, not argued. The layout is ggml's definition as written
+down in `quant.h`; what checks it is an encoder transcribed from the quantizer's
+side, and then, on the same opt-in real file, four things this repository did not
+write: all 33 Q6_K tensors span exactly 210 bytes a superblock to the next
+tensor's offset; every superblock read holds the scale code −128, and every
+sub-block's extreme code sits at the negative end of q, as ggml's quantizer
+leaves them (74–90% under four plausible misreadings); and the per-column RMS of
+a layer's `attn_v` tracks that of its Q4_K `attn_q` (|r| 0.69), which a permuted
+row does not (0.39 at best).
 
 **`vit.c`** — the CLIP vision transformer forward pass, end to end: patch embed,
 24 pre-LN blocks, CLS pooling, projection. On BioCLIP-2 (ViT-L/14) the
