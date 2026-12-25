@@ -3,6 +3,7 @@
 
     .venv/bin/python tools/gen_lm_fixtures.py tokenizer
     .venv/bin/python tools/gen_lm_fixtures.py tokenizer-real MODEL.gguf
+    .venv/bin/python tools/gen_lm_fixtures.py lm
 
 No download and no network. `tokenizer` trains a tiny byte-level BPE vocabulary
 on the text below and writes tests/fixtures/tokenizer.gguf. `tokenizer-real`
@@ -19,6 +20,14 @@ Where the expected ids come from. Neither the C code nor a port of it:
 What is written here is the glue between them. That makes this an independent
 check of each stage, and not a comparison with a reference Llama tokenizer:
 none is available offline.
+
+`lm` writes two tiny random-weight models (lm.gguf, lm_tied.gguf) and what they
+should compute (lm_ref.gguf). The reference forward below is plain torch in
+float64. Its attention, RMS norm and SiLU are torch's own functions and its
+rotation is checked against timm's, but the wiring of the block was written
+here, from the same reading of the architecture as the C code. It catches a
+kernel or indexing bug. It cannot catch a shared misreading of the format; only
+another engine running the same file could.
 """
 import argparse
 import mmap
@@ -340,14 +349,181 @@ def make_tokenizer_real(path):
           f"{sum(map(len, ids))} ids)")
 
 
+# ------------------------------------------------------------- the tiny models
+
+class TinyLM:
+    """A Llama-family causal LM, random weights, float64 reference forward."""
+
+    def __init__(self, seed, vocab, d, heads, kv, layers, ffn, base, factor, tied, eps=1e-5):
+        import torch
+        self.t = torch
+        self.vocab, self.d, self.H, self.G = vocab, d, heads, kv
+        self.L, self.F, self.base, self.factor, self.eps = layers, ffn, base, factor, eps
+        self.hd = d // heads
+        rng = np.random.default_rng(seed)
+
+        def mat(n_out, n_in, gain=1.0):
+            return (rng.standard_normal((n_out, n_in)) * gain / np.sqrt(n_in)).astype(np.float32)
+
+        def gamma():
+            return (1.0 + 0.2 * rng.standard_normal(d)).astype(np.float32)
+        w = {"token_embd.weight": rng.standard_normal((vocab, d)).astype(np.float32)}
+        if factor is not None:
+            w["rope_freqs.weight"] = np.asarray(factor, dtype=np.float32)
+        for i in range(layers):
+            b = f"blk.{i}."
+            # q and k get a gain so that attention is peaked, not near uniform
+            w[b + "attn_norm.weight"] = gamma()
+            w[b + "attn_q.weight"] = mat(d, d, 1.7)
+            w[b + "attn_k.weight"] = mat(kv * self.hd, d, 1.7)
+            w[b + "attn_v.weight"] = mat(kv * self.hd, d)
+            w[b + "attn_output.weight"] = mat(d, d)
+            w[b + "ffn_norm.weight"] = gamma()
+            w[b + "ffn_gate.weight"] = mat(ffn, d, 1.5)
+            w[b + "ffn_up.weight"] = mat(ffn, d, 1.5)
+            w[b + "ffn_down.weight"] = mat(d, ffn)
+        w["output_norm.weight"] = gamma()
+        if not tied:
+            w["output.weight"] = mat(vocab, d, 4.0)
+        self.w = w
+
+    def write(self, path, vocab=None, ctx=256):
+        w = Writer(str(path))
+        w.add_string("general.architecture", "llama")
+        w.add_string("general.name", "random weights, a test fixture")
+        for k, v in (("block_count", self.L), ("context_length", ctx),
+                     ("embedding_length", self.d), ("feed_forward_length", self.F),
+                     ("attention.head_count", self.H), ("attention.head_count_kv", self.G),
+                     ("rope.dimension_count", self.hd), ("vocab_size", self.vocab)):
+            w.add_u32("llama." + k, v)
+        w.add_f32("llama.rope.freq_base", self.base)
+        w.add_f32("llama.attention.layer_norm_rms_epsilon", self.eps)
+        if vocab is not None:
+            add_vocab(w, *vocab)
+        for name, arr in self.w.items():
+            w.add_tensor(name, arr)
+        print(f"wrote {path}  ({w.write() / 1024:.1f} KiB)")
+
+    def rope(self, x, pos):
+        """x [heads, T, hd]. Adjacent pairs as complex numbers, times e^(i angle)."""
+        t = self.t
+        f = t.tensor(np.float64(np.float32(self.base)), dtype=x.dtype) ** (
+            -t.arange(0, self.hd, 2, dtype=x.dtype) / self.hd)
+        if self.factor is not None:
+            f = f / t.tensor(np.asarray(self.factor, dtype=np.float32)).to(x.dtype)
+        ang = t.outer(pos.to(x.dtype), f)
+        z = t.view_as_complex(x.reshape(*x.shape[:-1], -1, 2).contiguous())
+        y = t.view_as_real(z * t.polar(t.ones_like(ang), ang)).reshape(x.shape)
+        from timm.layers.pos_embed_sincos import apply_rot_embed
+        z2 = apply_rot_embed(x, ang.sin().repeat_interleave(2, -1),
+                             ang.cos().repeat_interleave(2, -1))
+        assert (y - z2).abs().max() < (1e-12 if x.dtype == t.float64 else 1e-5)
+        return y
+
+    def forward(self, ids, dtype):
+        """[T] ids to the taps and the logits, whole sequence at once."""
+        t, fn = self.t, self.t.nn.functional
+        w = {k: t.tensor(v).to(dtype) for k, v in self.w.items()}
+        eps = float(np.float32(self.eps))
+        T, pos = len(ids), t.arange(len(ids))
+        heads = lambda y, n: y.view(T, n, self.hd).transpose(0, 1)
+        norm = lambda y, g: fn.rms_norm(y, (self.d,), g, eps)
+        x = w["token_embd.weight"][t.tensor(ids)]
+        taps = {"embd": x}
+        for i in range(self.L):
+            b = f"blk.{i}."
+            h = norm(x, w[b + "attn_norm.weight"])
+            q = self.rope(heads(h @ w[b + "attn_q.weight"].T, self.H), pos)
+            k = self.rope(heads(h @ w[b + "attn_k.weight"].T, self.G), pos)
+            v = heads(h @ w[b + "attn_v.weight"].T, self.G)
+            k, v = (y.repeat_interleave(self.H // self.G, 0) for y in (k, v))
+            a = fn.scaled_dot_product_attention(q, k, v, is_causal=True)
+            x = x + a.transpose(0, 1).reshape(T, self.d) @ w[b + "attn_output.weight"].T
+            h = norm(x, w[b + "ffn_norm.weight"])
+            g = fn.silu(h @ w[b + "ffn_gate.weight"].T) * (h @ w[b + "ffn_up.weight"].T)
+            x = x + g @ w[b + "ffn_down.weight"].T
+            if i == 0:
+                taps["blk0"] = x
+        taps["blk_last"] = x
+        x = norm(x, w["output_norm.weight"])
+        taps["norm"] = x
+        taps["logits"] = x @ w.get("output.weight", w["token_embd.weight"]).T
+        return taps
+
+
+def make_lm():
+    import torch
+    t = torch
+    out = Writer(str(FIXTURES / "lm_ref.gguf"))
+    out.add_string("general.architecture", "tc-lm-fixtures")
+    out.add_u32("fixtures.seed", SEED)
+    rng = np.random.default_rng(SEED)
+
+    # Grouped-query heads (4 on 2), a rope_freqs table, its own output matrix,
+    # and the tokenizer; then the other branch of each: one kv head per head, no
+    # table, output tied to the embedding.
+    hd = 16
+    factor = [1.0, 1.0, 1.0, 1.25, 2.5, 5.0, 8.0, 8.0]
+    models = {
+        "lm": (TinyLM(SEED, VOCAB, 64, 4, 2, 2, 96, 500000.0, factor, False),
+               FIXTURES / "lm.gguf", train_vocab(VOCAB)),
+        "lm_tied": (TinyLM(SEED + 1, 40, 24, 3, 3, 1, 32, 10000.0, None, True),
+                    FIXTURES / "lm_tied.gguf", None)}
+    for name, (m, path, vocab) in models.items():
+        m.write(path, vocab)
+        ids = rng.integers(0, m.vocab, 49).tolist()
+        ref = m.forward(ids, t.float64)
+        f32 = m.forward(ids, t.float32)
+        out.add_i32(f"{name}.tokens", ids)
+        for k, v in ref.items():
+            out.add_tensor(f"{name}.{k}", v.numpy())
+            print(f"  {name}.{k:9s} |x| max {v.abs().max():.3f}   torch fp32 differs by "
+                  f"{(f32[k].double() - v).abs().max():.2e}")
+
+    # ---- the ops alone. Positions start past zero, and rows differ in scale.
+    f64 = lambda a: t.tensor(np.asarray(a, dtype=np.float32)).double()
+    x = rng.standard_normal((5, 48)) * np.array([1, 1e-4, 1e3, 30, 1])[:, None]
+    g = rng.standard_normal(48)
+    out.add_tensor("rmsnorm.x", x)
+    out.add_tensor("rmsnorm.gamma", g)
+    out.add_tensor("rmsnorm.out", t.nn.functional.rms_norm(
+        f64(x), (48,), f64(g), float(np.float32(1e-5))).numpy())
+    a = np.concatenate([np.linspace(-100, 100, 201), rng.standard_normal(56) * 3])
+    b = rng.standard_normal(257)
+    out.add_tensor("swiglu.gate", a)
+    out.add_tensor("swiglu.up", b)
+    out.add_tensor("swiglu.out", (t.nn.functional.silu(f64(a)) * f64(b)).numpy())
+    m = models["lm"][0]
+    x = rng.standard_normal((7, 3 * hd))
+    for pos0 in (0, 5, 100000):
+        y = m.rope(f64(x).view(7, 3, hd).transpose(0, 1), t.arange(pos0, pos0 + 7))
+        out.add_tensor(f"rope.out{pos0}", y.transpose(0, 1).reshape(7, 3 * hd).numpy())
+    out.add_tensor("rope.x", x)
+    out.add_tensor("rope.factor", np.asarray(factor))
+    T, pos0, H, G, w = 6, 9, 6, 2, 8
+    q = rng.standard_normal((T, H * w)) * 1.5
+    k, v = (rng.standard_normal((pos0 + T, G * w)) * 1.5 for _ in range(2))
+    split = lambda y, n: f64(y).view(-1, n, w).transpose(0, 1)
+    K, V = (split(y, G).repeat_interleave(H // G, 0) for y in (k, v))
+    mask = t.ones(T, pos0 + T, dtype=t.bool).tril(pos0)
+    y = t.nn.functional.scaled_dot_product_attention(split(q, H), K, V, attn_mask=mask)
+    for n, arr in (("q", q), ("k", k), ("v", v),
+                   ("out", y.transpose(0, 1).reshape(T, H * w).numpy())):
+        out.add_tensor(f"gqa.{n}", arr)
+    print(f"wrote {out.path}  ({out.write() / 1024:.1f} KiB)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="what", required=True)
     sub.add_parser("tokenizer")
     sub.add_parser("tokenizer-real").add_argument("model")
+    sub.add_parser("lm")
     args = ap.parse_args()
     if args.what == "tokenizer":
         make_tokenizer()
+    elif args.what == "lm":
+        make_lm()
     else:
         make_tokenizer_real(args.model)
 

@@ -17,7 +17,7 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 
 ```
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
-    is in progress: the BPE tokenizer is built, the forward is not
+    is in progress: the BPE tokenizer and the fp32 forward are built
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
@@ -538,6 +538,32 @@ agreement with one is **not verified**. Two differences are known. Letters and
 digits added after Unicode 13 are classed as punctuation, and U+001C to U+001F
 count as whitespace here but not in a current regex engine.
 
+**`lm_ops.c`** — the reference ops the family needs beyond `ops.c`: RMSNorm,
+SwiGLU, rotary embedding, and causal grouped-query attention over a key/value
+store. Causality is not a mask: a query is handed only the keys it may see.
+
+**`lm.c`** — the forward: token ids in, logits out. Matmuls go through the
+stage-02 kernels, and Q8_0 and Q4_K weights are read from the mapping in place;
+the other ops are the reference kernels, called on row ranges (and on single
+attention heads) across the pool. Every hyperparameter is read from the file.
+The loader refuses a missing key, a `llama.*` key it does not know, a tensor of
+the wrong shape, and a tensor it would not read, because each of those means the
+file asks for other arithmetic than this forward does.
+
+The gate (`test_lm`) is max |Δlogit| < 1e-4 against a float64 torch forward, on
+two tiny random-weight models that between them take every branch of the loader:
+measured 1.3e-5 on the stage-02 kernels and 1.7e-5 on the scalar reference, on
+logits up to 19. The result is memcmp-identical on pools of 1, 2, 3 and 8
+threads, and a Q8_0 copy gives the bits of its own decoded weights.
+
+What that does not show: the reference's block wiring was written for this
+repository, so a shared misreading of the format would pass. Three things were
+checked on a real Llama-3.1-8B file instead, without running it (`TC_REAL_GGUF`):
+all its keys and all 292 tensors are the ones the loader expects, the size of its
+q rows follows the adjacent-pair rotary layout, and its `rope_freqs` table is the
+published Llama 3.1 rule applied as a divisor. That file does not load yet: part
+of it is Q6_K, which has no kernel here. **No real model has been run.**
+
 ## Next
 
 - [x] Scalar fp32 reference kernels: matmul, softmax, layernorm, gelu
@@ -585,7 +611,9 @@ count as whitespace here but not in a current regex engine.
       kernels take raw pointers so the indexing stays checkable; the descriptor
       arrives when a graph needs it (see `src/ops.h`)
 - [x] BPE tokenizer for the Llama-3 family, gated at equality
-- [ ] The causal-LM path: RMSNorm, RoPE, grouped-query attention, SwiGLU
+- [x] The causal-LM forward: RMSNorm, RoPE, grouped-query attention, SwiGLU,
+      logits within 1e-4 of a float64 torch reference on two tiny models
+- [ ] **Gate still open:** the same logits from an independent engine
 
 ## Licence and attribution
 
