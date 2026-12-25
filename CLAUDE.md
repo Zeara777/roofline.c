@@ -28,9 +28,12 @@ Borrowed from `PLAN.md`, and it applies in commits, docs and conversation:
 - **CLAIMED** — asserted, unverified. Say so before it is relied on.
 
 *Every performance number in this repository is reproducible from a command in
-it, or it is labelled a target.* The 68 GB/s in the README is **DERIVED from a
-spec sheet and has never been measured on this machine** — every roofline figure
-inherits that, so do not print it as fact.
+it, or it is labelled a target.* The bandwidth is the worked example. Until
+2026-09-11 every roofline figure here divided by 68 GB/s, which was **DERIVED
+from a spec sheet** (68.26). `make bandwidth` then read **62 GB/s** on this
+machine — MEASURED, 90–91% of the spec — and every ceiling moved with it. A spec
+figure is not a measurement: label it, and do not print it as fact. The same
+goes for a number taken on a loaded machine; say that it was.
 
 **Do not report a task as done when it was not run.** "Tests pass" means the
 tests ran in this session. A skipped step gets said out loud.
