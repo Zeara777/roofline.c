@@ -13,7 +13,8 @@ Fixtures are written as GGUF so the C test harness reads them with the loader
 it already has, rather than inventing a second file format.
 
 Setup for the full mode:
-    python3 -m venv .venv && .venv/bin/pip install numpy torch open_clip_torch
+    python3.12 -m venv .venv
+    .venv/bin/python -m pip install --require-hashes -r requirements.lock
     .venv/bin/python tools/export_vit_gguf.py --model hf-hub:imageomics/bioclip-2
 
 torch + open_clip cost ~600 MB on macOS arm64 (measured); the BioCLIP-2

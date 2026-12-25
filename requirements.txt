@@ -8,19 +8,31 @@
 # Exact versions, captured 2026-09-07 from a working .venv on macOS arm64
 # (~600 MB total; the 2-3 GB figure people quote is a Linux/CUDA build).
 #
+# INSTALL from requirements.lock, not from this file. The lock holds the same
+# 31 versions plus the sha256 of every file PyPI lists for each, so a wheel
+# re-uploaded or altered at the same version is refused rather than installed:
+#
 #     python3.12 -m venv .venv        # Python 3.11 or newer; 3.12 is what is tested
-#     .venv/bin/pip install -r requirements.txt
+#     .venv/bin/python -m pip install --require-hashes -r requirements.lock
 #
-# ⚠️ NOT YET HASH-PINNED. Exact versions stop the common case — a dependency
-# silently moving to a newly-published malicious release — but they do not
-# detect a re-uploaded artifact at the same version. Closing that needs
-# `--require-hashes`, which needs the hashes generated at install time:
+# (or `uv pip install --python .venv/bin/python --require-hashes -r
+# requirements.lock`.) The lock carries `--only-binary :all:`, so no package's
+# build script runs. pip itself comes from the venv and is not pinned.
 #
-#     pip install pip-tools
-#     pip-compile --generate-hashes --output-file requirements.lock requirements.txt
+# It was resolved for Python 3.12 on macOS arm64. On Linux torch asks for more
+# packages than these; --require-hashes then stops with their names, and that
+# platform needs its own lock.
 #
-# Left undone deliberately rather than faked: writing hashes I derived from an
-# already-installed tree would attest to nothing.
+# This file stays the one to edit: it says which versions and why, and
+# scripts/dep-audit.sh reads it. After changing a pin, regenerate the lock in
+# the same commit, with a date that leaves new releases 14 days to be caught:
+#
+#     uv pip compile requirements.txt --python .venv/bin/python \
+#         --only-binary :all: --emit-build-options --generate-hashes \
+#         --no-annotate --exclude-newer <date> -o requirements.lock
+#
+# What the hashes attest: the files are the ones PyPI's index listed when the
+# lock was made (2026-12-25). That is trust on first use, not a review of them.
 #
 # Repinned 2026-12-12 against OSV, wheels only, each release 14+ days old:
 # certifi and setuptools first, then pillow 12.3.0 -> 13.0.0 and filelock
