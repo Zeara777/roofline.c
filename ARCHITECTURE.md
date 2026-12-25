@@ -190,8 +190,10 @@ mark is reported rather than guessed.
 | Everything else | planned — see `README.md` |
 
 Every check count above is what `make` printed on 2026-11-06, except `io/gguf`
-and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks; `make`: 6262; with Q6_K, on
-2026-12-25, `test_quant`: 2821), and `ops/` and `mha`, which are 2026-12-25. The scalar ViT
+and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks; `make`: 6262), and `ops/`,
+`mha`, Q6_K and the LM half, which are 2026-12-25 (`make`: 41,427 checks in 14 test programs; 42,191 with a real Llama-3.1-8B Q4_K_M file given
+through `TC_REAL_GGUF`, of them 2905 in `test_quant`, 16,534 in `test_tokenizer`, 8,059 in
+`test_sampler` and 8,994 in `test_json_mask`). The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —
 which against the ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from
@@ -216,7 +218,8 @@ then showed the reference norms, GELU and adds at 16–18% of its *wall* time �
 seven workers asleep while one thread ran them — so they now run on the pool
 too, as the reference kernels called on row ranges; that took the forward from
 0.65 to 0.55 s. On 2026-12-12 the quantized kernels followed (`tc_linear_q`,
-see README); no forward uses them yet. Use user time, not wall
+see README); since 2026-12-25 the LM forward reads its quantized weights through them
+(`src/lm.c`), on fixture models only; the ViT forward does not use them. Use user time, not wall
 time, for single-thread work: wall time also counts any time the machine spends
 asleep, and on 8 GiB it counts re-faulting a mapping that did not stay
 resident — both were visible in these measurements. For the pool, wall time is

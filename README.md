@@ -648,7 +648,9 @@ just did, peak resident memory included.
       VNNI path, which is a different op (`docs/X86_PORT.md`)
 - [ ] Q4_K GEMV past its decode: integer dot products against per-block
       quantized activations — a different op, with its own accuracy gate
-- [ ] Wire `tc_linear_q` into a forward (a quantized ViT export, or the LM path)
+- [x] Wire `tc_linear_q` into a forward: the LM path reads Q8_0 and Q4_K weights in place
+      (`src/lm.c`), gated on fixture models
+- [ ] A quantized ViT export through `tc_linear_q`, and the LM forward on a real checkpoint
 - [x] Preprocessing: PIL's bicubic in 22-bit fixed point, centre crop, CLIP
       mean/std — gated at **byte equality** against PIL, 70 checks
 - [x] A decoder, so a real photograph can get in: P6/P5 (PPM/PGM), and
