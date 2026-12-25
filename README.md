@@ -17,8 +17,8 @@ Commit-time and cadence security guards: [`docs/SECURITY_GUARDS.md`](docs/SECURI
 
 ```
 01  fp32 forward pass — GGUF loader, ViT encoder    ← encoder done; the LM half
-    is in progress: the BPE tokenizer, the fp32 forward and the KV cache are
-    built
+    is in progress: the BPE tokenizer, the fp32 forward, the KV cache and the
+    sampler are built
 02  quantization + hand-written SIMD (NEON on M1, AVX2/VNNI on x86)
                                                     ← opened: NEON GEMM and
     attention at 80% / 45% of the one-thread roof, now on all eight cores with
@@ -574,6 +574,14 @@ q rows follows the adjacent-pair rotary layout, and its `rope_freqs` table is th
 published Llama 3.1 rule applied as a divisor. That file does not load yet: part
 of it is Q6_K, which has no kernel here. **No real model has been run.**
 
+**`sampler.c`** — logits to one token. Greedy at temperature 0, the lowest id on
+a tie. Otherwise temperature first, then the shortest most-likely prefix whose
+mass reaches top-p, then one draw from a splitmix64 stream, so a run repeats from
+its seed. Some engines apply the two the other way round, which is a different
+distribution for the same numbers. A NaN logit is refused rather than sampled
+around. Gated in `test_sampler` against the published splitmix64 sequence,
+hand-computed distributions, and a full sort on 4000 random cases.
+
 **`tc-generate`** — a prompt in, text out. Text goes to stdout; the prefill and
 decode rates, the context used, KV-cache bytes per token and peak resident memory
 go to stderr. The prompt is used as given: applying a chat template is the
@@ -582,6 +590,7 @@ tool asks for `--bos` or `--no-bos` instead of guessing.
 
 ```sh
 ./build/tc-generate model.gguf "The reef is" --bos --tokens=64
+./build/tc-generate model.gguf "The reef is" --bos --temp=0.8 --top-p=0.9 --seed=1
 ```
 
 ## Next
@@ -634,6 +643,7 @@ tool asks for `--bos` or `--no-bos` instead of guessing.
 - [x] The causal-LM forward: RMSNorm, RoPE, grouped-query attention, SwiGLU,
       logits within 1e-4 of a float64 torch reference on two tiny models
 - [x] A static KV cache, prefill and decode split and timed apart
+- [x] A sampler: greedy, then temperature and top-p from a fixed seed
 - [ ] **Gate still open:** the same logits from an independent engine
 
 ## Licence and attribution

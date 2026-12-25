@@ -179,6 +179,7 @@ mark is reported rather than guessed.
 | `ops/` LM reference kernels | **built** (`src/lm_ops.c`): rmsnorm, swiglu, rope (adjacent pairs, angles in double), causal grouped-query attention; each gated against float64 torch |
 | `models/lm` | **built** in fp32 for the Llama family, 261 checks; max \|Δlogit\| 1.7e-5 against float64 torch on two tiny random-weight models (bound 1e-4), the same bits on any pool; Q8_0 / Q4_K weights read in place; not yet compared with another engine and not yet run on a real model |
 | KV cache | **built**: static, fp32, one sequence, rewindable; any cut of a sequence into calls gives the whole run's bits on the reference kernels, and max \|Δlogit\| 1.5e-5 on the stage-02 ones |
+| sampler | **built**, 8,059 checks; greedy, or temperature then top-p on a seeded splitmix64 stream; the same token as a full sort on 4000 random cases |
 | `tc-generate` | **built**; prompt → text, prefill and decode timed apart, cache size and peak RSS reported |
 | Unicode tables | generated (Unicode 13.0.0), used by the tokenizer |
 | `io/` image preprocess | **built**, 70 checks; byte-exact vs PIL on 6 cases, clean under ASAN+UBSan |

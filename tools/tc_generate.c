@@ -2,6 +2,7 @@
  *
  *   tc-generate model.gguf "a prompt" [--tokens=N] [--ctx=N] [--batch=N]
  *               [--threads=N] [--bos|--no-bos] [--special]
+ *               [--temp=T [--top-p=P] [--seed=N]]
  *
  * The text goes to stdout and everything about it to stderr, so the output can
  * be piped. The two phases are timed apart because they are limited by
@@ -23,6 +24,7 @@
 #include "arena.h"
 #include "lm.h"
 #include "pool.h"
+#include "sampler.h"
 #include "tokenizer.h"
 
 static double now_s(void)
@@ -62,11 +64,14 @@ static bool int_opt(const char *arg, const char *name, long lo, long hi, int *ou
     return true;
 }
 
-static int32_t argmax(const float *x, int n)
+static bool float_opt(const char *arg, const char *name, float *out, bool *bad)
 {
-    int32_t best = 0;
-    for (int32_t i = 1; i < n; i++) if (x[i] > x[best]) best = i;
-    return best;
+    const size_t n = strlen(name);
+    if (strncmp(arg, name, n) != 0) return false;
+    char *end;
+    *out = strtof(arg + n, &end);           /* the range is the sampler's to check */
+    if (end == arg + n || *end != '\0') *bad = true;
+    return true;
 }
 
 static void usage(void)
@@ -79,13 +84,17 @@ static void usage(void)
             "  --threads=N      default: every CPU\n"
             "  --bos, --no-bos  begin with the BOS token or not; needed when the file\n"
             "                   does not say\n"
+            "  --temp=T         sampling temperature (default 0: greedy)\n"
+            "  --top-p=P        keep the most likely tokens up to mass P (default 1)\n"
+            "  --seed=N         of the random stream (default 0)\n"
             "  --special        read control tokens such as <|eot_id|> in PROMPT\n");
 }
 
 int main(int argc, char **argv)
 {
     const char *path = NULL, *prompt = NULL;
-    int n_gen = 128, n_ctx = 0, batch = 256, threads = tc_pool_default_threads(), bos = -1;
+    int n_gen = 128, n_ctx = 0, batch = 256, threads = tc_pool_default_threads(), bos = -1, seed = 0;
+    float temp = 0.0f, top_p = 1.0f;
     bool special = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -99,6 +108,9 @@ int main(int argc, char **argv)
         else if (int_opt(a, "--ctx=", 1, 1 << 24, &n_ctx, &bad)) {}
         else if (int_opt(a, "--batch=", 1, 1 << 16, &batch, &bad)) {}
         else if (int_opt(a, "--threads=", 1, 256, &threads, &bad)) {}
+        else if (int_opt(a, "--seed=", 0, INT32_MAX, &seed, &bad)) {}
+        else if (float_opt(a, "--temp=", &temp, &bad)) {}
+        else if (float_opt(a, "--top-p=", &top_p, &bad)) {}
         else if (strcmp(a, "--bos") == 0) bos = 1;
         else if (strcmp(a, "--no-bos") == 0) bos = 0;
         else if (strcmp(a, "--special") == 0) special = true;
@@ -106,6 +118,10 @@ int main(int argc, char **argv)
         if (bad) { fprintf(stderr, "tc-generate: bad argument '%s'\n", a); usage(); return 2; }
     }
     if (path == NULL || prompt == NULL) { usage(); return 2; }
+
+    tc_sampler_t smp;
+    if (!tc_sampler_init(&smp, temp, top_p, (uint64_t)seed))
+        return die("sampling", "--temp must be 0 or more, --top-p in (0, 1]");
 
     arena_t meta = arena_create(1ull << 30, "model");
     arena_t work = arena_create(1ull << 30, "prompt");
@@ -164,7 +180,8 @@ int main(int argc, char **argv)
     const char *stop = "token limit";
     double t_dec = 0.0;
     while (made < n_gen) {
-        const int32_t id = argmax(logits, m.n_vocab);
+        const int32_t id = tc_sample(&smp, logits, m.n_vocab, NULL, &work);
+        if (id < 0) return die("sampling", "no usable logit: the forward gave NaN or infinity");
         if (id == t.eos) { stop = "end-of-sequence token"; break; }
         size_t n;
         const char *b = tc_tok_bytes(&t, id, &n);
@@ -187,6 +204,9 @@ int main(int argc, char **argv)
     if (forwards > 0)
         fprintf(stderr, "  decode   %d forwards in %.3f s = %.1f tok/s\n",
                 forwards, t_dec, forwards / t_dec);
+    if (temp > 0.0f)
+        fprintf(stderr, "  sampling temperature %g, top-p %g, seed %d\n",
+                (double)temp, (double)top_p, seed);
     fprintf(stderr, "  stopped after %d tokens: %s\n", made, stop);
     fprintf(stderr, "  context  %d of %d (model limit %d); KV cache %zu bytes a token, %s in all\n",
             c.n_past, n_ctx, m.n_ctx_train, per_token,
