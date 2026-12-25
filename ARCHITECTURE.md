@@ -163,13 +163,13 @@ mark is reported rather than guessed.
 |---|---|
 | `core/arena` | **built**, 54 checks, clean under ASAN+UBSan |
 | `io/gguf` | **built**, 74 checks, verified against a 4.58 GiB model; a block type's *rows* must be whole blocks (2026-12-12; it checked only the total) |
-| `ops/` reference kernels | **built**, 14 checks against PyTorch golden vectors, tolerance per op |
+| `ops/` reference kernels | **built**, 79 checks: PyTorch golden vectors with a tolerance per op, and every negative dimension refused with nothing read or written |
 | `core/pool` threading | **built**, 135 checks and clean under TSAN; chunks claimed from an atomic counter (4 P + 4 E cores), 1 µs per dispatch MEASURED (quiet, 2026-12-12; 2 µs loaded); NULL means "run inline" |
 | `gemm` stage-02 kernel | **built**, 158 checks against the reference and bit-identical across pool sizes; NEON 4x4 tile, 82.0–83.7 GFLOP/s one thread = 80–84% of the same-run peak, 34x the reference; 374.5 GFLOP/s on 8 threads = 76.8% of the same-run 8-thread peak (median of three quiet `make flops`, 2026-12-12; 85.6% on 11-06 was against a load-depressed peak); the ViT forward's matmuls run through it |
 | `quant/` dequant | **built** for F32 (zero-copy), F16, Q8_0 and Q4_K — for a block type it is a gate's other half, not the forward's path |
 | `quant/` reference | **built**: `tc_ref_linear_q` (`src/quant.c`), the definition of a Q8_0 or Q4_K weight times fp32 activations, read from the blocks in place; gated against dequantize + `tc_ref_linear` at 8e-7 of sum\|x·w\| against a measured 8.2e-8 (Q8_0) and 7.7e-8 (Q4_K); the Q4_K scale packing checked against a separate encoder on all 64 codes × 8 slots; on real blocks (opt-in, `TC_REAL_GGUF`) every one of 24,576 Llama-3.1-8B Q4_K superblocks carries ggml's quantizer fingerprint (top 6-bit code 63) |
 | `gemm` quantized kernel | **built** for Q8_0 and Q4_K: `tc_linear_q`, blocks decoded in registers (GEMV) or into a 4-row L1 panel swept by the fp32 tile (M ≥ 4); gated against `tc_ref_linear_q` at 6e-6 of sum\|x·w\| against a measured 4.8e-7 / 4.6e-7, bit-identical to `tc_linear` on the dequantized matrix and across pools of 1–8; GEMM 0.98–1.00x the fp32 kernel for both; GEMV on 8 threads 52.1 GB/s of weights (Q8_0, 84% of the measured 62) and 23.2 GB/s (Q4_K, 37%: decode-bound) — median of three quiet `make flops`, 2026-12-12; Q6_K refused |
-| `mha` stage-02 kernel | **built**, 3667 checks against the reference and bit-identical across pool sizes; 4-row strip, 43.1–47.6 GFLOP/s one thread over runs = 42–47% of the same-run peak, 5.5x the reference; 186.7 GFLOP/s on 8 threads = 38.3% of the same-run 8-thread peak (quiet, 2026-12-12); the ViT forward's attention runs through it |
+| `mha` stage-02 kernel | **built**, 4643 checks against the reference and bit-identical across pool sizes; 4-row strip, 43.1–47.6 GFLOP/s one thread over runs = 42–47% of the same-run peak, 5.5x the reference; 186.7 GFLOP/s on 8 threads = 38.3% of the same-run 8-thread peak (quiet, 2026-12-12); the ViT forward's attention runs through it |
 | `models/vit` | **built**, 42 checks; fp32 embedding cosine 0.999999919 vs PyTorch; five taps and the embedding bit-identical between one thread and a pool of every CPU |
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
@@ -182,7 +182,8 @@ mark is reported rather than guessed.
 | Everything else | planned — see `README.md` |
 
 Every check count above is what `make` printed on 2026-11-06, except `io/gguf`
-and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks; `make`: 6262). The scalar ViT
+and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks), and `ops/` and
+`mha`, which are 2026-12-25 (`make`: 7303). The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —
 which against the ≈162 GFLOP of matmuls a ViT-L/14 image needs (derived from

@@ -297,6 +297,10 @@ int main(void)
             { 0, 2, 4 }, { 2, 0, 4 }, { 2, 2, 0 }, { 0, 0, 0 },
             { -1, 2, 4 }, { 2, -1, 4 }, { 2, 2, -1 }, { -1, -1, -1 },
             { 0, -1, 4 }, { INT_MIN, 2, 4 },
+            /* n_head * head_dim past INT_MAX: the product is formed in size_t.
+             * T = 0 keeps the buffers out of it, so what is gated is the
+             * multiply, and it is UBSan (make ASAN=1) that can see it. */
+            { 0, 2, INT_MAX }, { 0, 65536, 65536 },
         };
         const int n_bad = (int)(sizeof bad / sizeof bad[0]);
         for (int i = 0; i < n_bad; i++) {

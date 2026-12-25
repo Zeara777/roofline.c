@@ -18,6 +18,14 @@
  *
  * Row-major throughout. Weight layouts follow PyTorch, so an exported tensor
  * is used exactly as stored.
+ *
+ * A negative dimension is refused by every kernel that takes its dimensions as
+ * int: the call returns at once and reads and writes nothing, so the output
+ * keeps every byte it had. There is no return value to report it, so a caller
+ * that can receive a negative dimension checks it first. A zero dimension is
+ * not refused: it has an answer. For most of them that answer is an empty
+ * output; the exception is K = 0 in gemm and linear, an empty sum, which
+ * writes zeros (and then the bias).
  */
 #ifndef TC_OPS_H
 #define TC_OPS_H
@@ -55,13 +63,7 @@ void tc_ref_softmax_rows(float *out, const float *x, int rows, int cols);
  * q, k, v are each [T, n_head * head_dim], heads contiguous within a row,
  * which is the layout a fused qkv projection produces.
  * out is [T, n_head * head_dim]. scale is 1/sqrt(head_dim).
- * scratch must hold at least T floats.
- *
- * A negative T, n_head or head_dim is refused: the call returns at once and
- * reads and writes nothing — out and scratch keep every byte they had. There
- * is no return value to report it, so a caller that can receive a negative
- * dimension checks it first. A zero dimension is not refused: it has an
- * answer, and that answer writes nothing to out either. */
+ * scratch must hold at least T floats; a refused call leaves it alone too. */
 void tc_ref_mha(float *out, const float *q, const float *k, const float *v,
                 int T, int n_head, int head_dim, float *scratch);
 

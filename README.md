@@ -199,7 +199,8 @@ read until it is touched.
 and quick GELU, softmax, multi-head attention. They are the *definition* of each
 op — never optimized, never vectorized, never threaded — and every later kernel
 is checked against them. Gated against PyTorch golden vectors in
-`tests/fixtures/ops.gguf`, with a tolerance per op.
+`tests/fixtures/ops.gguf`, with a tolerance per op. A negative dimension is
+refused before it is cast to an index: the call reads and writes nothing.
 
 **`gemm.c`** — stage 02 opens: the fp32 GEMM, NEON 4x4 register tile, sixteen
 independent accumulators so the FMA pipes run at throughput rather than
@@ -223,7 +224,7 @@ It softmaxes a **strip of four query rows at a time**, which is what makes the
 tiling pay: each key row loaded feeds four score accumulators, and each value
 row loaded feeds four output rows. Sixteen accumulators at both ends, for the
 reason `gemm.c` gives at more length. Gated against `tc_ref_mha` in `test_mha`
-(3667 checks: every strip and tail path, each of `head_dim`'s three walks,
+(4643 checks: every strip and tail path, each of `head_dim`'s three walks,
 multi-head strides, golden vectors, bit-stable reruns, a scratch canary, the
 same bits on pools of 2, 3 and 8 threads with the canary past each pool's
 scratch intact, and scores driven past fp32's exp range so a dropped

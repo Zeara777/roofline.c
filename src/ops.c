@@ -2,9 +2,18 @@
 
 #include <math.h>
 
+/* A negative dimension is refused by every kernel here that takes its
+ * dimensions as int, before any of them is cast or multiplied: (size_t)-1 is
+ * SIZE_MAX, so a negative count is a loop over the address space and a
+ * negative width is a stride across it. The refusal is the one tc_ref_linear_q
+ * makes (quant.c) — nothing read, nothing written — but these signatures have
+ * no return value to carry the `false`, so it is a no-op (ops.h). */
+
 void tc_ref_gemm(float *C, const float *A, const float *B,
                  int M, int N, int K, bool b_transposed)
 {
+    if (M < 0 || N < 0 || K < 0) return;
+
     /* Dimensions arrive as int because that is what reads clearly at the call
      * site, but every index is computed in size_t: M*N on a real model
      * overflows a 32-bit int long before it overflows memory. */
@@ -28,6 +37,9 @@ void tc_ref_gemm(float *C, const float *A, const float *B,
 void tc_ref_linear(float *y, const float *x, const float *W, const float *bias,
                    int M, int N, int K)
 {
+    /* Not left to tc_ref_gemm: the bias loop below casts M and N itself. */
+    if (M < 0 || N < 0 || K < 0) return;
+
     tc_ref_gemm(y, x, W, M, N, K, true);
     if (bias != NULL)
         for (size_t m = 0; m < (size_t)M; m++)
@@ -37,6 +49,8 @@ void tc_ref_linear(float *y, const float *x, const float *W, const float *bias,
 void tc_ref_layernorm(float *out, const float *x, const float *gamma,
                       const float *beta, int rows, int cols, float eps)
 {
+    if (rows < 0 || cols < 0) return;
+
     for (size_t r = 0; r < (size_t)rows; r++) {
         const float *in = x + r * (size_t)cols;
         float *o = out + r * (size_t)cols;
@@ -94,6 +108,10 @@ void tc_ref_gelu_quick(float *out, const float *x, size_t n)
 
 void tc_ref_softmax_rows(float *out, const float *x, int rows, int cols)
 {
+    /* cols == 0 as well: the max below starts from in[0], which an empty row
+     * does not have. Its answer is an empty row, so nothing is written. */
+    if (rows < 0 || cols <= 0) return;
+
     for (size_t r = 0; r < (size_t)rows; r++) {
         const float *in = x + r * (size_t)cols;
         float *o = out + r * (size_t)cols;
@@ -112,17 +130,13 @@ void tc_ref_softmax_rows(float *out, const float *x, int rows, int cols)
 void tc_ref_mha(float *out, const float *q, const float *k, const float *v,
                 int T, int n_head, int head_dim, float *scratch)
 {
-    /* Refused before any of them is cast or multiplied: (size_t)-1 is
-     * SIZE_MAX, so a negative T or n_head is a loop over the address space,
-     * and a negative head_dim is a stride across it. The refusal is the one
-     * tc_ref_linear_q makes (quant.c) — nothing written — but this signature
-     * has no return value to carry the `false`, so it is a no-op (ops.h). */
     if (T < 0 || n_head < 0 || head_dim < 0) return;
 
-    const int D = n_head * head_dim;
     const float scale = 1.0f / sqrtf((float)head_dim);
 
-    const size_t Ds = (size_t)D, hd = (size_t)head_dim;
+    /* The row width is a product of two ints and is formed in size_t: as an
+     * int it overflows, which is undefined, once it passes INT_MAX. */
+    const size_t hd = (size_t)head_dim, Ds = (size_t)n_head * hd;
     for (size_t h = 0; h < (size_t)n_head; h++) {
         const size_t off = h * hd;
         for (size_t t = 0; t < (size_t)T; t++) {

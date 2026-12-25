@@ -10,6 +10,7 @@
 #include "gguf.h"
 #include "ops.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -58,6 +59,22 @@ static void cmp(const char *what, const float *got, const float *want,
     } else {
         printf("   %-16s abs %.3g  rel %.3g\n", what, worst_abs, worst_rel);
     }
+}
+
+/* A call that must write nothing gets NULL inputs, so a single read of them
+ * stops the test, and an output whose every float is POISON before and after. */
+#define POISON 3.0f
+#define N_OUT  16
+
+static void poison(float *p)
+{
+    for (int i = 0; i < N_OUT; i++) p[i] = POISON;
+}
+
+static bool untouched(const float *p)
+{
+    for (int i = 0; i < N_OUT; i++) if (p[i] != POISON) return false;
+    return true;
 }
 
 int main(void)
@@ -145,6 +162,69 @@ int main(void)
         tc_ref_mha(out, T("mha.q", NULL), T("mha.k", NULL), T("mha.v", NULL),
                    Tn, H, HD, scratch);
         cmp("mha", out, T("mha.out", NULL), (size_t)Tn * (size_t)H * (size_t)HD, 1e-5f, 1e-5f);
+    }
+
+    /* ---- refused dimensions: nothing read, nothing written ----
+     * Each negative alone, all together, beside a zero (which must not hide
+     * it), and INT_MIN, whose cast is not SIZE_MAX but 2^64 - 2^31. */
+    {
+        float o[N_OUT];
+        static const struct { int M, N, K; } bad[] = {
+            { -1, 2, 3 }, { 2, -1, 3 }, { 2, 2, -1 }, { -1, -1, -1 },
+            { 0, -1, 3 }, { -1, 0, 3 }, { 2, 0, -1 }, { INT_MIN, 2, 3 },
+            { 2, INT_MIN, 3 }, { 2, 2, INT_MIN },
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            const int M = bad[i].M, N = bad[i].N, K = bad[i].K;
+            poison(o);
+            tc_ref_gemm(o, NULL, NULL, M, N, K, true);
+            CHECK(untouched(o));
+            tc_ref_gemm(o, NULL, NULL, M, N, K, false);
+            CHECK(untouched(o));
+            tc_ref_linear(o, NULL, NULL, NULL, M, N, K);
+            CHECK(untouched(o));
+            /* with a bias to add, the second loop is reached too */
+            static const float bias[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            tc_ref_linear(o, NULL, NULL, bias, M, N, K);
+            CHECK(untouched(o));
+        }
+        static const struct { int rows, cols; } badr[] = {
+            { -1, 4 }, { 2, -1 }, { -1, -1 }, { 0, -1 }, { -1, 0 },
+            { INT_MIN, 4 }, { 2, INT_MIN },
+        };
+        for (size_t i = 0; i < sizeof badr / sizeof badr[0]; i++) {
+            poison(o);
+            tc_ref_layernorm(o, NULL, NULL, NULL, badr[i].rows, badr[i].cols, 1e-5f);
+            CHECK(untouched(o));
+            tc_ref_softmax_rows(o, NULL, badr[i].rows, badr[i].cols);
+            CHECK(untouched(o));
+        }
+    }
+
+    /* ---- zero dimensions: not refused, they have an answer ----
+     * An empty output, read from nothing: softmax used to take in[0] of an
+     * empty row. K = 0 is the one that writes, an empty sum per element. */
+    {
+        float o[N_OUT];
+        const float *none = o + N_OUT;   /* one past the end: valid to form,
+                                          * and ASAN stops any read of it */
+        poison(o);
+        tc_ref_gemm(o, none, none, 0, 2, 3, true);
+        tc_ref_gemm(o, none, none, 2, 0, 3, true);
+        tc_ref_linear(o, none, none, NULL, 0, 2, 3);
+        tc_ref_layernorm(o, none, none, NULL, 0, 4, 1e-5f);
+        tc_ref_layernorm(o, none, none, NULL, 2, 0, 1e-5f);
+        tc_ref_softmax_rows(o, none, 0, 4);
+        tc_ref_softmax_rows(o, none, 2, 0);
+        CHECK(untouched(o));
+
+        static const float bias[2] = { 5.0f, -7.0f };
+        tc_ref_gemm(o, none, none, 2, 2, 0, true);
+        for (int i = 0; i < 4; i++) CHECK(o[i] == 0.0f);
+        CHECK(o[4] == POISON);
+        tc_ref_linear(o, none, none, bias, 2, 2, 0);
+        for (int i = 0; i < 4; i++) CHECK(o[i] == bias[i % 2]);
+        CHECK(o[4] == POISON);
     }
 
     gguf_close(&G);
