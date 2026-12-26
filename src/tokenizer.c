@@ -231,6 +231,28 @@ static bool get_id(tc_tokenizer_t *t, const gguf_t *g, const char *key, int32_t 
     return true;
 }
 
+/* The end tokens of the Llama 3 and 3.1 prompt format (tokenizer.h says why
+ * there is a list of names at all, and why it is these three). */
+static const char *const END_NAME[] = { "<|end_of_text|>", "<|eot_id|>", "<|eom_id|>" };
+
+static bool add_stop(tc_tokenizer_t *t, int32_t id, uint32_t why, const char *what)
+{
+    if (id < 0) return true;
+    if (t->type[id] != TC_TOK_CONTROL) {
+        char nm[48];
+        return ERR(t, "%s is token %d '%s' of type %d: an end token must be a control token"
+                   " (type 3)", what, (int)id,
+                   gguf_str_cstr(nm, sizeof nm, (gguf_str_t){ (const char *)t->bytes + t->span[id].off,
+                                                              t->span[id].len }), (int)t->type[id]);
+    }
+    int32_t i = 0;
+    while (i < t->n_stop && t->stop[i].id < id) i++;
+    if (i < t->n_stop && t->stop[i].id == id) { t->stop[i].why |= why; return true; }
+    for (int32_t j = t->n_stop++; j > i; j--) t->stop[j] = t->stop[j - 1];
+    t->stop[i] = (tc_tok_stop_t){ id, why };
+    return true;
+}
+
 bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a)
 {
     memset(t, 0, sizeof *t);
@@ -370,7 +392,21 @@ bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a)
     }
 
     if (!get_id(t, g, "tokenizer.ggml.bos_token_id", &t->bos) ||
-        !get_id(t, g, "tokenizer.ggml.eos_token_id", &t->eos)) return false;
+        !get_id(t, g, "tokenizer.ggml.eos_token_id", &t->eos) ||
+        !get_id(t, g, "tokenizer.ggml.eot_token_id", &t->eot) ||
+        !get_id(t, g, "tokenizer.ggml.eom_token_id", &t->eom)) return false;
+
+    /* ---- every token that ends a run: the file's keys, then the family's
+     * names. A name is looked for among the normal tokens too, so that one
+     * typed as text is refused and not passed over. */
+    if (!add_stop(t, t->eos, TC_STOP_EOS, "tokenizer.ggml.eos_token_id") ||
+        !add_stop(t, t->eot, TC_STOP_EOT, "tokenizer.ggml.eot_token_id") ||
+        !add_stop(t, t->eom, TC_STOP_EOM, "tokenizer.ggml.eom_token_id")) return false;
+    for (size_t i = 0; i < sizeof END_NAME / sizeof END_NAME[0]; i++) {
+        int32_t id = tc_tok_special_id(t, END_NAME[i]);
+        if (id < 0) id = find_bytes(t, (const unsigned char *)END_NAME[i], strlen(END_NAME[i]));
+        if (!add_stop(t, id, TC_STOP_NAME, "an end token of the Llama-3 format")) return false;
+    }
     uint64_t v;
     t->add_bos = gguf_get_u64(g, "tokenizer.ggml.add_bos_token", &v) ? (v != 0) : -1;
     return true;
@@ -598,6 +634,29 @@ const char *tc_tok_bytes(const tc_tokenizer_t *t, int32_t id, size_t *len)
 bool tc_tok_is_special(const tc_tokenizer_t *t, int32_t id)
 {
     return id >= 0 && id < t->n_vocab && t->type[id] != TC_TOK_NORMAL;
+}
+
+uint32_t tc_tok_stop_why(const tc_tokenizer_t *t, int32_t id)
+{
+    for (int32_t i = 0; i < t->n_stop; i++)
+        if (t->stop[i].id == id) return t->stop[i].why;
+    return 0;
+}
+
+const char *tc_tok_stop_str(uint32_t why, char *buf, size_t cap)
+{
+    static const struct { uint32_t bit; const char *text; } WHY[] = {
+        { TC_STOP_EOS, "the file's eos_token_id" }, { TC_STOP_EOT, "the file's eot_token_id" },
+        { TC_STOP_EOM, "the file's eom_token_id" }, { TC_STOP_NAME, "a Llama-3 end token by name" },
+    };
+    size_t at = 0;
+    if (cap > 0) buf[0] = '\0';
+    for (size_t i = 0; i < sizeof WHY / sizeof WHY[0]; i++) {
+        if ((why & WHY[i].bit) == 0 || at >= cap) continue;
+        const int n = snprintf(buf + at, cap - at, "%s%s", at > 0 ? "; " : "", WHY[i].text);
+        if (n > 0) at += (size_t)n;
+    }
+    return buf;
 }
 
 int32_t tc_tok_special_id(const tc_tokenizer_t *t, const char *name)

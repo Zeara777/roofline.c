@@ -57,7 +57,9 @@ int  tc_json_min_close(const tc_json_t *j);
  * token, which tc_tok_load checks.
  *
  * Special tokens are forbidden, except that a finished object allows the
- * end-of-sequence token and nothing else. */
+ * tokens that end generation (t->stop) and nothing else. Every one of those is
+ * a control token, which tc_tok_load checks, so none of them can be allowed
+ * while the object is still open. */
 int  tc_json_mask(const tc_json_t *j, const tc_tokenizer_t *t, int budget, uint8_t *allowed);
 
 #endif /* TC_JSON_MASK_H */

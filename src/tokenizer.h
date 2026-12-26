@@ -79,6 +79,36 @@
  *      - Types 2, 5 and 6 are refused here. There, an unknown token is treated
  *        as a control token, and unused and byte tokens are never looked for.
  *
+ * The end of generation. A model says it is done by producing a token, and a
+ * family can have several: Llama 3.1 ends a text, a turn and a message with
+ * three different ones. Stopping at one of them only runs past the others to
+ * the token limit. t->stop holds every token that ends a run, each with the
+ * reason it is there:
+ *
+ *   by key    tokenizer.ggml.eos_token_id, eot_token_id and eom_token_id, each
+ *             when the file has it
+ *   by name   a token spelled <|end_of_text|>, <|eot_id|> or <|eom_id|>
+ *
+ * The keys are the file's own word. The names are a rule of this code, so here
+ * is all of it. They are the three end tokens of the Llama 3 and 3.1 prompt
+ * format as its authors publish it, the one family this tokenizer accepts
+ * (llama-bpe). They are needed because a converted file names only one end
+ * token in a key: the Llama-3.1-8B file this was checked on has eos_token_id =
+ * <|eot_id|> and neither of the other keys, so by its keys alone a run would
+ * pass <|eom_id|> and <|end_of_text|>. No other name is matched. llama.cpp
+ * matches about 25 names of many families and also ends at a file's
+ * fill-in-the-middle pad, repo and separator tokens; a llama-bpe file that
+ * relies on one of those without naming it in a key ends there and not here.
+ *
+ * Every end token must be a control token (type 3). A file that names another
+ * kind in one of the keys, or types one of the three names otherwise, is
+ * refused: an end token that plain text can spell, or that the merges can
+ * produce, is not something to run and hope. So the promise about control
+ * tokens covers them: text from outside cannot spell the end of a run.
+ *
+ * A caller should not take any of this on trust. tc-generate prints the set
+ * and each reason before it generates anything.
+ *
  * Nothing about the vocabulary is assumed. Tokens, types, merges and the
  * pre-tokenizer's name come from the file, and a file is refused, with a
  * reason, when a key is missing, when it names another pre-tokenizer, or when
@@ -102,6 +132,14 @@
 #define TC_TOK_CONTROL 3
 #define TC_TOK_USER    4
 
+/* Why a token ends generation; a token can have several reasons. */
+#define TC_STOP_EOS  1u             /* the file's tokenizer.ggml.eos_token_id */
+#define TC_STOP_EOT  2u             /* the file's tokenizer.ggml.eot_token_id */
+#define TC_STOP_EOM  4u             /* the file's tokenizer.ggml.eom_token_id */
+#define TC_STOP_NAME 8u             /* one of the family's three names        */
+#define TC_TOK_MAX_STOP 6           /* three keys and three names             */
+
+typedef struct { int32_t id; uint32_t why; } tc_tok_stop_t;
 typedef struct { uint32_t off, len; } tc_tok_span_t;
 typedef struct { int32_t left, right, rank, id; } tc_tok_merge_t;  /* id < 0: empty */
 
@@ -121,6 +159,9 @@ typedef struct {
     int32_t        n_user;          /* how many of them are user defined      */
 
     int32_t        bos, eos;        /* -1 when the file names none            */
+    int32_t        eot, eom;        /* end of turn, end of message: the same  */
+    tc_tok_stop_t  stop[TC_TOK_MAX_STOP];   /* every end token, by id         */
+    int32_t        n_stop;          /* 0: nothing but a limit ends a run      */
     int            add_bos;         /* the file's own flag; -1 when absent    */
     char           err[256];
 } tc_tokenizer_t;
@@ -158,6 +199,14 @@ bool        tc_tok_is_special(const tc_tokenizer_t *t, int32_t id);
 
 /* The id of a special token by its exact spelling, or -1. */
 int32_t     tc_tok_special_id(const tc_tokenizer_t *t, const char *name);
+
+/* Does this token end generation? The TC_STOP_* reasons, or 0 when it does not
+ * (and for an id outside the vocabulary). */
+uint32_t    tc_tok_stop_why(const tc_tokenizer_t *t, int32_t id);
+
+/* The reasons in words, into buf; returns buf. All four together are 102
+ * characters; a shorter buffer gets them cut, never overrun. */
+const char *tc_tok_stop_str(uint32_t why, char *buf, size_t cap);
 
 /* Stage 1 alone: the length in bytes of the first piece of the text, 0 when
  * len is 0. The text must be valid UTF-8; tc_tok_encode checks that first. */

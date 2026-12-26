@@ -556,6 +556,139 @@ static void section_refusals(gguf_t *g)
     CHECK(tc_tok_load(&t, g, &A));                  /* every edit was undone */
 }
 
+/* ---- the tokens that end a run */
+
+static tc_tok_stop_t STOP_GOT[TC_TOK_MAX_STOP];
+
+/* Load the file as it is edited now. The number of end tokens, which are left
+ * in STOP_GOT; -1 with the reason in err when the file is refused. */
+static int stops(const gguf_t *g, char *err, size_t cap)
+{
+    const size_t mark = arena_mark(&A);
+    tc_tokenizer_t t;
+    const bool ok = tc_tok_load(&t, g, &A);
+    arena_release(&A, mark);
+    snprintf(err, cap, "%s", ok ? "" : t.err);
+    if (!ok) return -1;
+    memcpy(STOP_GOT, t.stop, sizeof STOP_GOT);
+    return (int)t.n_stop;
+}
+
+static bool stop_is(const gguf_t *g, int n, const tc_tok_stop_t *want)
+{
+    char err[256];
+    bool ok = stops(g, err, sizeof err) == n;
+    for (int i = 0; ok && i < n; i++)
+        ok = STOP_GOT[i].id == want[i].id && STOP_GOT[i].why == want[i].why;
+    if (!ok) fprintf(stderr, "  stop set: expected %d tokens%s%s\n", n, *err ? "; refused: " : "", err);
+    return ok;
+}
+
+static bool stop_refused(const gguf_t *g, const char *needle)
+{
+    char err[256];
+    const bool ok = stops(g, err, sizeof err) == -1 && strstr(err, needle) != NULL;
+    if (!ok) fprintf(stderr, "  stop set: expected a refusal with \"%s\", got \"%s\"\n", needle, err);
+    return ok;
+}
+
+/* The fixture's vocabulary ends with: 442 zqx (normal), 443 <|begin_of_text|>,
+ * 444 <|end_of_text|>, 445 <|eot_id|> (control), 446 <mark>, 447 <mark>+ (user
+ * defined). Its keys name 443 as BOS and 445 as EOS. */
+static void section_stop(gguf_t *g, const tc_tokenizer_t *t)
+{
+#define STR(lit) ((gguf_str_t){ lit, sizeof lit - 1 })
+#define SET(...) (sizeof (tc_tok_stop_t[]){ __VA_ARGS__ } / sizeof(tc_tok_stop_t)), (tc_tok_stop_t[]){ __VA_ARGS__ }
+    const uint32_t EOS = TC_STOP_EOS, EOT = TC_STOP_EOT, EOM = TC_STOP_EOM, NAME = TC_STOP_NAME;
+    CHECK(tc_tok_special_id(t, "<|end_of_text|>") == 444 && tc_tok_special_id(t, "<|eot_id|>") == 445);
+    CHECK(t->eos == 445 && t->eot == -1 && t->eom == -1);
+
+    /* As the file is: one end token by its key and its name, one by its name
+     * alone. Stopping at the key's token only would run past the other. */
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOS | NAME })));
+    CHECK(tc_tok_stop_why(t, 444) == NAME && tc_tok_stop_why(t, 445) == (EOS | NAME));
+    CHECK(tc_tok_stop_why(t, 443) == 0 && tc_tok_stop_why(t, 446) == 0 && tc_tok_stop_why(t, 0) == 0);
+    CHECK(tc_tok_stop_why(t, -1) == 0 && tc_tok_stop_why(t, t->n_vocab) == 0);
+    char buf[128], small[8];
+    CHECK_STR(tc_tok_stop_str(EOS | NAME, buf, sizeof buf), "the file's eos_token_id; a Llama-3 end token by name");
+    CHECK_STR(tc_tok_stop_str(NAME, buf, sizeof buf), "a Llama-3 end token by name");
+    CHECK_STR(tc_tok_stop_str(0, buf, sizeof buf), "");
+    CHECK_STR(tc_tok_stop_str(EOS | EOT | EOM | NAME, buf, sizeof buf),
+              "the file's eos_token_id; the file's eot_token_id; the file's eom_token_id; "
+              "a Llama-3 end token by name");
+    CHECK(strlen(tc_tok_stop_str(EOS | NAME, small, sizeof small)) == 7);     /* cut, not overrun */
+
+    gguf_kv_t *bos = (gguf_kv_t *)gguf_find(g, "tokenizer.ggml.bos_token_id"),
+              *eos = (gguf_kv_t *)gguf_find(g, "tokenizer.ggml.eos_token_id");
+    gguf_arr_t *tok = &((gguf_kv_t *)gguf_find(g, "tokenizer.ggml.tokens"))->v.arr,
+               *typ = &((gguf_kv_t *)gguf_find(g, "tokenizer.ggml.token_type"))->v.arr;
+    int32_t *types = malloc((size_t)typ->len * sizeof *types);
+    if (types == NULL || bos == NULL || eos == NULL) exit(1);
+    memcpy(types, typ->data, (size_t)typ->len * sizeof *types);
+    const void *const file_types = typ->data;
+    typ->data = types;
+    const gguf_str_t bos_key = bos->key, eos_key = eos->key, t442 = tok->strs[442],
+                     t444 = tok->strs[444], t445 = tok->strs[445];
+
+    /* ---- the keys. Each is the file's own word, and is taken when present. */
+    eos->key = STR("x");                                    /* no key at all */
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, NAME })));
+    eos->key = STR("tokenizer.ggml.eot_token_id");
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOT | NAME })));
+    eos->key = STR("tokenizer.ggml.eom_token_id");
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOM | NAME })));
+    eos->key = eos_key;
+    bos->key = STR("tokenizer.ggml.eot_token_id");          /* a third token, by key alone */
+    CHECK(stop_is(g, SET({ 443, EOT }, { 444, NAME }, { 445, EOS | NAME })));
+    bos->key = STR("tokenizer.ggml.eom_token_id");
+    CHECK(stop_is(g, SET({ 443, EOM }, { 444, NAME }, { 445, EOS | NAME })));
+    bos->v.u32 = 445;                                       /* two keys, one token */
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOS | EOM | NAME })));
+    bos->v.u32 = 1u << 20;
+    CHECK(stop_refused(g, "'tokenizer.ggml.eom_token_id' is not a token"));
+    bos->key = STR("tokenizer.ggml.eot_token_id");
+    CHECK(stop_refused(g, "'tokenizer.ggml.eot_token_id' is not a token"));
+    bos->v.u32 = 443;
+    bos->key = bos_key;
+
+    /* ---- the names: these three spellings and no other. */
+    tok->strs[444] = STR("<|eom_id|>");
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOS | NAME })));
+    tok->strs[444] = STR("<|im_end|>");                     /* another family's end token */
+    CHECK(stop_is(g, SET({ 445, EOS | NAME })));
+    tok->strs[444] = STR("<|END_OF_TEXT|>");
+    CHECK(stop_is(g, SET({ 445, EOS | NAME })));
+    tok->strs[445] = STR("<|end|>");                        /* the key still names it */
+    CHECK(stop_is(g, SET({ 445, EOS })));
+    eos->key = STR("x");                                    /* nothing ends a run */
+    CHECK(stop_is(g, 0, NULL));
+    eos->key = eos_key;
+    tok->strs[444] = t444;
+    tok->strs[445] = t445;
+
+    /* ---- an end token that is not a control token is refused, by key or by
+     * name: text could spell it, or the merges could produce it. */
+    types[444] = TC_TOK_USER;
+    CHECK(stop_refused(g, "token 444 '<|end_of_text|>' of type 4: an end token must be a control token"));
+    types[444] = TC_TOK_CONTROL;
+    tok->strs[442] = STR("<|eom_id|>");                     /* a normal token with the name */
+    CHECK(stop_refused(g, "token 442 '<|eom_id|>' of type 1: an end token must be a control token"));
+    tok->strs[442] = t442;
+    eos->v.u32 = 446;                                       /* the key names <mark> */
+    CHECK(stop_refused(g, "tokenizer.ggml.eos_token_id is token 446 '<mark>' of type 4"));
+    eos->v.u32 = 442;
+    CHECK(stop_refused(g, "tokenizer.ggml.eos_token_id is token 442 'zqx' of type 1"));
+    eos->v.u32 = 445;
+
+    typ->data = file_types;
+    free(types);
+    CHECK(stop_is(g, SET({ 444, NAME }, { 445, EOS | NAME })));     /* every edit was undone */
+    printf("   stop set: <|end_of_text|> by name, <|eot_id|> by key and name; 3 keys, 3 names,\n"
+           "   and an end token that is not a control token is refused\n");
+#undef SET
+#undef STR
+}
+
 static void section_real(void)
 {
     const char *path = getenv("TC_REAL_GGUF");
@@ -571,6 +704,41 @@ static void section_real(void)
     const bool loaded = tc_tok_load(&t, &g, &A);
     CHECK(loaded);
     if (!loaded) { fprintf(stderr, "  TC_REAL_GGUF: %s\n", t.err); return; }
+    /* The stop set, worked out here from the file's keys and the three names,
+     * and held against what the loader made of them. */
+    static const char *const KEY[] = { "tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+                                       "tokenizer.ggml.eom_token_id" };
+    static const char *const NAME[] = { "<|end_of_text|>", "<|eot_id|>", "<|eom_id|>" };
+    static const uint32_t BIT[] = { TC_STOP_EOS, TC_STOP_EOT, TC_STOP_EOM };
+    int32_t want_id[6], named[3];
+    uint32_t want_why[6];
+    int n_want = 0;
+    for (int k = 0; k < 6; k++) {
+        uint64_t v = 0;
+        int32_t id = -1;
+        if (k < 3 && gguf_get_u64(&g, KEY[k], &v)) id = (int32_t)v;
+        if (k >= 3) id = named[k - 3] = tc_tok_special_id(&t, NAME[k - 3]);
+        if (id < 0) continue;
+        int at = 0;
+        while (at < n_want && want_id[at] != id) at++;
+        if (at == n_want) { want_id[n_want] = id; want_why[n_want++] = 0; }
+        want_why[at] |= k < 3 ? BIT[k] : TC_STOP_NAME;
+    }
+    CHECK_EQ_U(t.n_stop, n_want);
+    for (int i = 0; i < n_want; i++) CHECK(tc_tok_stop_why(&t, want_id[i]) == want_why[i]);
+    for (int32_t i = 0; i < t.n_stop; i++) {
+        char why[128];
+        size_t len;
+        const char *b = tc_tok_bytes(&t, t.stop[i].id, &len);
+        CHECK(t.type[t.stop[i].id] == TC_TOK_CONTROL && (i == 0 || t.stop[i - 1].id < t.stop[i].id));
+        printf("   real vocabulary: stops at %d '%.*s': %s\n", (int)t.stop[i].id, (int)len, b,
+               tc_tok_stop_str(t.stop[i].why, why, sizeof why));
+    }
+    /* A Llama 3.1 vocabulary has all three names, at the ids another engine
+     * listed as its end-of-generation tokens for this vocabulary. */
+    if (t.n_vocab == 128256 && named[0] >= 0 && named[1] >= 0 && named[2] >= 0)
+        CHECK(t.n_stop == 3 && t.stop[0].id == 128001 && t.stop[1].id == 128008 && t.stop[2].id == 128009
+              && named[0] == 128001 && named[1] == 128009 && named[2] == 128008);
     gguf_close(&g);                                 /* the tables are copies */
     if (!gguf_open(&fx, FX_REAL, &A)) { fprintf(stderr, "  %s\n", fx.err); exit(1); }
     CHECK_EQ_U(t.n_vocab, gguf_u64_or(&fx, "real.n_vocab", 0));
@@ -623,6 +791,7 @@ int main(void)
     section_variant(&g);
     section_contract(&t);
     section_refusals(&g);
+    section_stop(&g, &t);
     gguf_close(&g);
     section_real();
 

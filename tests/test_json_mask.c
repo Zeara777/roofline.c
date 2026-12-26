@@ -127,7 +127,7 @@ static void section_mask(const tc_tokenizer_t *t)
                 size_t n;
                 const char *s = tc_tok_bytes(t, id, &n);
                 tc_json_t k = j;
-                const bool w = tc_json_done(&j) ? id == t->eos
+                const bool w = tc_json_done(&j) ? tc_tok_stop_why(t, id) != 0
                     : !tc_tok_is_special(t, id) && tc_json_feed(&k, s, n)
                       && tc_json_min_close(&k) <= BUDGET[b] - 1;
                 want += w;

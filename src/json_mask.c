@@ -214,7 +214,7 @@ int tc_json_mask(const tc_json_t *j, const tc_tokenizer_t *t, int budget, uint8_
     const bool done = tc_json_done(j);
     for (int32_t id = 0; id < t->n_vocab; id++) {
         if (done || tc_tok_is_special(t, id)) {
-            allowed[id] = done && id == t->eos;
+            allowed[id] = done && tc_tok_stop_why(t, id) != 0;
         } else {
             size_t n;
             const char *b = tc_tok_bytes(t, id, &n);

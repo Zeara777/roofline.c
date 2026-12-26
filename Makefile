@@ -97,7 +97,7 @@ TEST_SRC := tests/test_arena.c tests/test_gguf.c tests/test_ops.c tests/test_poo
             tests/test_gemm.c tests/test_mha.c tests/test_vit.c tests/test_image.c \
             tests/test_ppm.c tests/test_quant.c
 TEST_SRC += tests/test_tokenizer.c tests/test_lm.c tests/test_sampler.c \
-            tests/test_json_mask.c
+            tests/test_json_mask.c tests/test_generate.c
 TESTS    := $(TEST_SRC:tests/%.c=$(BUILD)/%)
 
 .PHONY: all tools test bandwidth flops clean disk summary scan scan-history audit audit-status guards tables-check
@@ -143,6 +143,10 @@ flops: $(BUILD)/tc-flops
 $(BUILD)/test_%: $(BUILD)/tests/test_%.o $(LIB_OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+# test_generate runs the tool itself, so `make test` alone has to build it. An
+# order-only prerequisite: the tool is not linked into the test.
+$(BUILD)/test_generate: | $(BUILD)/tc-generate
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(@D)

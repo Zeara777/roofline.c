@@ -693,18 +693,75 @@ RFC 8259 decides, for each token of the vocabulary, whether the text would still
 be the start of a valid object; the sampler then never sees the others. It also
 counts the bytes needed to finish, and near the token limit it allows only tokens
 that leave room to close, so a run that starts with two tokens or more always
-ends in a complete object. It knows JSON and no schema. Gated in `test_json_mask`
-against the verdict of Python's `json` on 4030 strings, and by 240 runs of a
-random-weight model, all complete.
+ends in a complete object. Once the object is closed, the only tokens allowed are
+the ones that end generation, all of them. It knows JSON and no schema. Gated in
+`test_json_mask` against the verdict of Python's `json` on 4030 strings, and by
+240 runs of a random-weight model, all complete.
 
 **`tc-generate`** — a prompt in, text out. Text goes to stdout; the prefill and
 decode rates, the context used, KV-cache bytes per token and peak resident memory
 go to stderr. The prompt is used as given: applying a chat template is the
 caller's job. If the file does not say whether a BOS token belongs in front, the
-tool asks for `--bos` or `--no-bos` instead of guessing. It stops at the file's
-`eos_token_id` and at no other token: a file that also names an end-of-turn or
-end-of-message token (Llama 3.1 has both) runs past them to the token limit.
-**Open.**
+tool asks for `--bos` or `--no-bos` instead of guessing.
+
+A run ends at the token limit, when the context is full, or at a token that ends
+generation, and a file can have several of those. The tool stops at every one:
+
+- by key: the tokens the file names in `tokenizer.ggml.eos_token_id`,
+  `eot_token_id` and `eom_token_id`, each when the file has it;
+- by name: a token spelled `<|end_of_text|>`, `<|eot_id|>` or `<|eom_id|>`, the
+  three end tokens of the Llama 3 prompt format as its authors publish it, and no
+  other name.
+
+The names are needed because a converted file names one end token in a key. The
+Llama-3.1-8B file has `eos_token_id` = 128009 `<|eot_id|>` and neither other
+key; the names add 128001 `<|end_of_text|>` and 128008 `<|eom_id|>`. Those are
+the three ids a llama.cpp server build lists as end of generation for that
+vocabulary (`test_tokenizer` holds the set to them under `TC_REAL_GGUF`). Every
+end token must be a control token, or the file is refused. The rule is in
+`src/tokenizer.h`, and the tool does not ask to be believed: it prints the set
+and each reason before the first token, and its last line names the token that
+ended the run.
+
+```
+  stops at 444 '<|end_of_text|>'        a Llama-3 end token by name
+           445 '<|eot_id|>'             the file's eos_token_id; a Llama-3 end token by name
+           1 other control token of the file does not end a run
+  ...
+  stopped after 4 tokens: end-of-generation token 444 '<|end_of_text|>'
+```
+
+stdout is text, so a control token the model produces is not written there: its
+spelling could not be told from the same characters as text. The summary counts
+them and names the first. A user-defined token is text and is written. A
+llama.cpp server does the same unless asked otherwise (read from
+`tools/server/server-context.cpp`; MEASURED on the one run below in which that
+server answered with text and the model had produced `<|begin_of_text|>`: its
+text left the token out, and was the same bytes as this tool's).
+
+Until 2026-12-25 the tool stopped at `eos_token_id` alone, wrote the other end
+tokens as text and ran on to the limit. `test_generate` runs the tool itself on
+the fixture model, whose first choice after the prompt `ryn` is an end token that
+no key names; with the earlier tool 9 of its checks fail. Against a llama.cpp
+server build, on that model (MEASURED on 2026-12-25 in a working session; the
+harness is not in this repository): 153 prompts, greedy, at most 12 tokens. The
+server stopped at `<|end_of_text|>` on 20, at `<|eot_id|>` on 63 and at its limit
+on 70. This tool generated the same tokens and stopped at the same place on all
+153; the earlier tool on 133, running past each of the 20. The server answered
+117 of the 153 whole runs with an error about the format of the output, which on
+random weights is mostly not UTF-8; those were read one token a request, and at
+each end token the server was asked again, unforced, whether it stops there. Of
+the 36 it answered, the text is the same bytes as this tool's in 34, and in the
+other two it had replaced a byte that is not UTF-8.
+
+Where the stop set still differs from llama.cpp's, read from its source
+(`src/llama-vocab.cpp`) and not measured: that engine also ends at about 25
+spellings of other model families and at a file's fill-in-the-middle pad, repo
+and separator tokens, and it assumes an end token (id 11) for a BPE file that
+names none. This tool matches three names, and a file that names no end token
+and has none of them stops only at a limit, which the tool says. `--tokens` and
+`--json` are as before: 144 `--json` runs gave the same bytes as the earlier tool,
+and the object is complete in every one.
 
 ```sh
 ./build/tc-generate model.gguf "The reef is" --bos --tokens=64
@@ -780,7 +837,9 @@ just did, peak resident memory included.
       (2026-12-25, see the language-model path); nothing on a real model
 - [x] Recognise user-defined tokens (type 4) in text without being asked, as the
       format's reference engine does; ids against that engine measured again
-- [ ] Stop `tc-generate` at every end-of-generation token the file names
+- [x] Stop `tc-generate` at every end-of-generation token: the ones the file
+      names in a key and the three of the Llama 3 format by name; the set is
+      printed before a run
 
 ## Licence and attribution
 

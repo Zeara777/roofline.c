@@ -13,6 +13,17 @@
  * always complete, within --tokens: near the limit, only tokens that still
  * leave room to close it are allowed.
  *
+ * A run ends at the token limit, when the context is full, or when the model
+ * produces a token that ends generation. A file can have several of those, and
+ * which ones this run will stop at, each with the reason, is printed before the
+ * first token is generated (tokenizer.h has the rule). The end token itself is
+ * not written; the last line names it.
+ *
+ * stdout is text. A control token the model produces is not text, so its
+ * spelling is not written there, where it could not be told from the same
+ * characters as text; the summary says how many were left out and which came
+ * first. User-defined tokens are text and are written.
+ *
  * The prompt is used as given. No chat template is applied: that belongs to the
  * caller. Control tokens spelled in the prompt are text unless --special is
  * given; user-defined tokens are read either way, because that is what the file
@@ -56,6 +67,36 @@ static int die(const char *what, const char *why)
 {
     fprintf(stderr, "tc-generate: %s: %s\n", what, why);
     return 1;
+}
+
+/* "444 '<|end_of_text|>'" */
+static const char *token_name(const tc_tokenizer_t *t, int32_t id, char *buf, size_t cap)
+{
+    size_t n;
+    const char *b = tc_tok_bytes(t, id, &n);
+    snprintf(buf, cap, "%d '%.*s'", (int)id, (int)(n < 64 ? n : 64), b != NULL ? b : "");
+    return buf;
+}
+
+/* Which tokens end this run, and why each: said before anything is generated,
+ * so that no output depends on a rule the reader was not shown. */
+static void print_stop_set(const tc_tokenizer_t *t)
+{
+    char nm[96], why[128];          /* the four reasons together are 102 characters */
+    int32_t control = 0;
+    for (int32_t id = 0; id < t->n_vocab; id++) control += t->type[id] == TC_TOK_CONTROL;
+    if (t->n_stop == 0) {
+        fprintf(stderr, "  stops at no token: the file names no end token in a key and has none of the\n"
+                "           Llama-3 names. Only --tokens or a full context ends this run\n");
+        return;
+    }
+    for (int32_t i = 0; i < t->n_stop; i++)
+        fprintf(stderr, "  %s %-28s %s\n", i == 0 ? "stops at" : "        ",
+                token_name(t, t->stop[i].id, nm, sizeof nm),
+                tc_tok_stop_str(t->stop[i].why, why, sizeof why));
+    const int other = (int)(control - t->n_stop);
+    fprintf(stderr, "           %d other control token%s of the file do%s not end a run\n",
+            other, other == 1 ? "" : "s", other == 1 ? "es" : "");
 }
 
 /* --name=N with N in lo .. hi. True when the argument is this option. */
@@ -147,6 +188,7 @@ int main(int argc, char **argv)
     if (bos < 0) bos = t.add_bos;
     if (bos < 0) return die(path, "the file does not say whether to add BOS: give --bos or --no-bos");
     if (bos == 1 && t.bos < 0) return die(path, "the file names no BOS token");
+    print_stop_set(&t);
 
     /* ---- prompt */
     const size_t len = strlen(prompt);
@@ -196,19 +238,31 @@ int main(int argc, char **argv)
     if (json && (mask = arena_alloc(&work, (size_t)m.n_vocab, 1)) == NULL)
         return die("memory", "cannot reserve the mask");
 
-    int made = 0, forwards = 0;
+    int made = 0, forwards = 0, unwritten = 0, first_unwritten = 0;
+    int32_t first_unwritten_id = -1;
+    char stop_buf[160];
     const char *stop = "token limit";
     double t_dec = 0.0;
     while (made < n_gen) {
         if (json) (void)tc_json_mask(&js, &t, n_gen - made, mask);
         const int32_t id = tc_sample(&smp, logits, m.n_vocab, mask, &work);
         if (id < 0) return die("sampling", "no usable logit: the forward gave NaN or infinity");
-        if (id == t.eos) { stop = "end-of-sequence token"; break; }
+        if (tc_tok_stop_why(&t, id) != 0) {
+            char nm[96];
+            snprintf(stop_buf, sizeof stop_buf, "end-of-generation token %s",
+                     token_name(&t, id, nm, sizeof nm));
+            stop = stop_buf;
+            break;
+        }
         size_t n;
         const char *b = tc_tok_bytes(&t, id, &n);
-        fwrite(b, 1, n, stdout);
-        fflush(stdout);
         made++;
+        if (t.type[id] == TC_TOK_CONTROL) {     /* not text: counted, not written */
+            if (unwritten++ == 0) { first_unwritten = made; first_unwritten_id = id; }
+        } else {
+            fwrite(b, 1, n, stdout);
+            fflush(stdout);
+        }
         if (json && tc_json_feed(&js, b, n) && tc_json_done(&js)) { stop = "object complete"; break; }
         if (made == n_gen) break;
         if (c.n_past == c.n_ctx) { stop = "context full"; break; }
@@ -230,6 +284,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "  sampling temperature %g, top-p %g, seed %d\n",
                 (double)temp, (double)top_p, seed);
     fprintf(stderr, "  stopped after %d tokens: %s\n", made, stop);
+    if (unwritten > 0) {
+        char nm[96];
+        fprintf(stderr, "  not written: %d control token%s among them, the first at token %d: %s\n",
+                unwritten, unwritten == 1 ? "" : "s", first_unwritten,
+                token_name(&t, first_unwritten_id, nm, sizeof nm));
+    }
     fprintf(stderr, "  context  %d of %d (model limit %d); KV cache %zu bytes a token, %s in all\n",
             c.n_past, n_ctx, m.n_ctx_train, per_token,
             arena_fmt_bytes(b1, sizeof b1, per_token * (size_t)n_ctx));
