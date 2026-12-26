@@ -43,8 +43,13 @@
 # pnpm is looked up on PATH first, then $NVM_DIR/versions/node/*/bin, newest
 # version first. None found: FAILED, "could not audit: pnpm not found".
 #
+# Which repos: $ROOFLINE_GUARD_REPOS (colon-separated), else the untracked
+# scripts/guarded-repos.local.txt, else this checkout alone. The last case is
+# never quiet: `check` reports the missing list as owed, the others say it on
+# stderr. See guarded-repos.example.txt.
+#
 # Exit: run   -> 0 all audits ran, 2 one or more could not run.
-#       check -> 0 nothing owed, 1 owed.
+#       check -> 0 nothing owed, 1 owed (a missing list is owed).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,11 +66,20 @@ dim() { printf '\033[2m%s\033[0m\n' "$*"; }
 # Which repos. Explicit list beats a filesystem sweep: a guard that discovers
 # its own scope silently changes what it covers when a directory appears, and
 # the day it stops covering something is the day nobody notices.
+#
+# The list is per machine and untracked (guarded-repos.example.txt says how to
+# make it): absolute paths on one machine are not part of a public tree. A
+# missing list must never read as "nothing to guard", so without one this
+# checkout alone is covered and the caller is told; see no_list below.
+LIST="$HERE/guarded-repos.local.txt"
+LIST_FIX="cp scripts/guarded-repos.example.txt scripts/guarded-repos.local.txt, then list the repos in it"
+list_missing() { [ -z "${ROOFLINE_GUARD_REPOS:-}" ] && [ ! -f "$LIST" ]; }
+
 default_repos() {
   if [ -n "${ROOFLINE_GUARD_REPOS:-}" ]; then
     printf '%s\n' "$ROOFLINE_GUARD_REPOS" | tr ':' '\n'
-  elif [ -f "$HERE/guarded-repos.txt" ]; then
-    grep -vE '^[[:space:]]*(#|$)' "$HERE/guarded-repos.txt"
+  elif [ -f "$LIST" ]; then
+    grep -vE '^[[:space:]]*(#|$)' "$LIST"
   else
     git -C "$HERE" rev-parse --show-toplevel 2>/dev/null
   fi
@@ -359,10 +373,17 @@ cmd_check() {
       msgs+=("$repo: $t advisories, severity unrated (audited ${age}d ago) — accept with: scripts/dep-audit.sh ack $repo")
     fi
   done
-  [ ${#msgs[@]} -eq 0 ] && return 0
-  ylw "dependency audit owed:"
-  printf '  %s\n' "${msgs[@]}"
-  printf '  run: make audit\n'
+  [ ${#msgs[@]} -eq 0 ] && [ "$no_list" = 0 ] && return 0
+  if [ "$no_list" = 1 ]; then
+    ylw "guarded-repos list missing:"
+    printf '  scripts/guarded-repos.local.txt does not exist: only this checkout is covered\n'
+    printf '  fix: %s\n' "$LIST_FIX"
+  fi
+  if [ ${#msgs[@]} -gt 0 ]; then
+    ylw "dependency audit owed:"
+    printf '  %s\n' "${msgs[@]}"
+    printf '  run: make audit\n'
+  fi
   return 1
 }
 
@@ -380,13 +401,20 @@ cmd_status() {
 
 sub="${1:-check}"; shift || true
 # bash 3.2 (what macOS ships) has neither mapfile nor readarray.
-repos=()
+repos=(); no_list=0
 if [ $# -eq 0 ]; then
+  list_missing && no_list=1
   while IFS= read -r _r; do [ -n "$_r" ] && repos+=("$_r"); done < <(default_repos)
 else
   repos=("$@")
 fi
-[ ${#repos[@]} -eq 0 ] && { echo "dep-audit: no repos configured" >&2; exit 2; }
+[ ${#repos[@]} -eq 0 ] && { echo "dep-audit: no repos configured (scripts/guarded-repos.local.txt names none)" >&2; exit 2; }
+# `check` folds the missing list into what it reports as owed; the rest say it
+# here, on stderr, so that a narrower scope is never a silent one.
+if [ "$no_list" = 1 ] && [ "$sub" != check ]; then
+  ylw "dep-audit: scripts/guarded-repos.local.txt is missing: covering this checkout only" >&2
+  dim "  fix: $LIST_FIX" >&2
+fi
 
 case "$sub" in
   run)    cmd_run    "${repos[@]}"; exit $(( $? ? 2 : 0 )) ;;

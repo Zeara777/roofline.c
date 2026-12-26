@@ -46,7 +46,7 @@ disables it for the line that matters, and nothing would ever say so.
 ### Installing it in another repo
 
 ```
-make guards                    # every repo in scripts/guarded-repos.txt
+make guards                    # every repo in scripts/guarded-repos.local.txt
 scripts/install-guards.sh --check
 scripts/install-guards.sh --uninstall
 ```
@@ -114,8 +114,35 @@ never does. The difference between this and a checklist in a document is that a
 checklist is read when you go looking for it — which is exactly when you did not
 need reminding.
 
+## Which repos are guarded
+
+`scripts/guarded-repos.local.txt`, one absolute path per line. It is **per
+machine and not tracked** (it is in `.gitignore`); the tracked
+`scripts/guarded-repos.example.txt` is the template:
+
+```
+cp scripts/guarded-repos.example.txt scripts/guarded-repos.local.txt
+```
+
+The list is explicit rather than discovered, and it is local rather than
+committed: an absolute path on one machine is a fact about that machine, and
+this tree is public. `ROOFLINE_GUARD_REPOS` (colon-separated) overrides the file
+for one invocation.
+
+**A missing list is never read as "nothing to guard".** Without the file,
+`dep-audit.sh` and `install-guards.sh` cover this checkout alone and say so:
+`dep-audit.sh check` reports the missing list as owed (exit 1), so the
+session-start hook repeats it until the file exists; the other subcommands and
+`install-guards.sh` say it on stderr. A list with no path in it is an error
+(`no repos configured`, exit 2), not a clean result.
+
+The commit-time hook does not read the list. It is installed per repo and calls
+`scripts/secret-scan.sh staged` in this checkout by absolute path.
+
 ## State
 
-`~/.cache/roofline-guards/` — one JSON per repo plus `cadence/` timestamps.
+`~/.cache/roofline-guards/` — one JSON per repo plus `cadence/` timestamps. The
+JSON is named after the repo's path as the list spells it, so a path respelled
+in the list reads as "never audited".
 Outside the repo on purpose: it records facts about this machine, not about the
 project, and it must never reach a commit.

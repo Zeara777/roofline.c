@@ -186,7 +186,7 @@ scan:
 scan-history:
 	@scripts/secret-scan.sh history
 
-# Dependency advisories across every repo in scripts/guarded-repos.txt.
+# Dependency advisories across every repo in scripts/guarded-repos.local.txt.
 # Needs the network. Records the result so the SessionStart hook can stay quiet.
 audit:
 	@scripts/dep-audit.sh run

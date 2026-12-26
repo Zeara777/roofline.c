@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the commit-time secret guard into repos on this machine.
 #
-#   install-guards.sh              install into every repo in guarded-repos.txt
+#   install-guards.sh              install into every repo in guarded-repos.local.txt
 #   install-guards.sh <repo>...    install into the named repos
 #   install-guards.sh --check      report which repos have the guard, install none
 #   install-guards.sh --uninstall  remove the guard (only hooks this wrote)
@@ -10,6 +10,10 @@
 # checkout, so the patterns are maintained in one place. .git/hooks is not
 # tracked by git and never travels with a clone — that is a property of git, not
 # an oversight here, and it is why this installer exists at all.
+#
+# The list of repos is per machine and untracked; guarded-repos.example.txt says
+# how to make it. $ROOFLINE_GUARD_REPOS (colon-separated) overrides it. With no
+# list this checkout alone is covered, and that is said on stderr.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,9 +25,17 @@ ylw() { printf '\033[33m%s\033[0m\n' "$*"; }
 grn() { printf '\033[32m%s\033[0m\n' "$*"; }
 dim() { printf '\033[2m%s\033[0m\n' "$*"; }
 
+LIST="$HERE/guarded-repos.local.txt"
 repo_list() {
   if [ -n "${ROOFLINE_GUARD_REPOS:-}" ]; then printf '%s\n' "$ROOFLINE_GUARD_REPOS" | tr ':' '\n'
-  else grep -vE '^[[:space:]]*(#|$)' "$HERE/guarded-repos.txt"; fi
+  elif [ -f "$LIST" ]; then grep -vE '^[[:space:]]*(#|$)' "$LIST"
+  else
+    # A missing list is not an empty one. Cover the one repo that is certain to
+    # exist, and say that the scope is narrower than a list would make it.
+    ylw "install-guards: scripts/guarded-repos.local.txt is missing: covering this checkout only" >&2
+    dim "  fix: cp scripts/guarded-repos.example.txt scripts/guarded-repos.local.txt, then list the repos in it" >&2
+    git -C "$HERE" rev-parse --show-toplevel 2>/dev/null
+  fi
 }
 
 write_hook() { # repo
@@ -65,7 +77,7 @@ case "${1:-}" in
 esac
 if [ $# -gt 0 ]; then targets=("$@")
 else while IFS= read -r r; do [ -n "$r" ] && targets+=("$r"); done < <(repo_list); fi
-[ ${#targets[@]} -eq 0 ] && { echo "install-guards: no repos" >&2; exit 2; }
+[ ${#targets[@]} -eq 0 ] && { echo "install-guards: no repos (scripts/guarded-repos.local.txt names none)" >&2; exit 2; }
 
 [ -x "$SCANNER" ] || { red "install-guards: $SCANNER is not executable"; exit 2; }
 

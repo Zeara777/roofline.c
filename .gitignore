@@ -23,3 +23,7 @@ StdyDocs/
 # Symlink to ~/research — the cross-project plan lives outside this public repo
 # but must be reachable from where the work happens.
 research
+
+# The repos the security guards cover on this machine, by absolute path. Per
+# machine, so never tracked; scripts/guarded-repos.example.txt is the template.
+scripts/guarded-repos.local.txt

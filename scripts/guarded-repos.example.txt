@@ -1,0 +1,28 @@
+# Repos the dependency audit and secret scan cover, one absolute path per line.
+#
+# This file is the example. The list itself is per machine and is not tracked:
+#
+#   cp scripts/guarded-repos.example.txt scripts/guarded-repos.local.txt
+#
+# then put the real paths in the copy. scripts/guarded-repos.local.txt is in
+# .gitignore: a path on one machine is a fact about that machine, not about the
+# project, and it does not belong in a public tree. $ROOFLINE_GUARD_REPOS
+# (colon-separated) overrides the file for one invocation.
+#
+# Explicit rather than discovered. A guard that sweeps the filesystem for repos
+# silently changes its own scope when a directory appears or is renamed, and the
+# day it stops covering something is the day nobody notices.
+#
+# For the same reason a missing list is never read as "nothing to guard". With
+# no local file the scripts cover this checkout alone and say so, and the
+# session-start hook repeats it until the file exists. A file with no path in
+# it is an error ("no repos configured"), not a clean result.
+#
+# Adding a repo to the list only affects `dep-audit.sh`. The commit-time secret
+# hook is per-repo and must be installed into each one: scripts/install-guards.sh
+#
+# The audit record in ~/.cache/roofline-guards/ is named after the path as it is
+# written in the list. Respell a path and that repo reads as "never audited".
+
+# /absolute/path/to/this/checkout
+# /absolute/path/to/another/repo
