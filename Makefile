@@ -165,10 +165,10 @@ test: disk $(TESTS)
 	if [ $$fail -eq 0 ]; then printf '\033[32mall tests passed\033[0m\n'; \
 	else printf '\033[31mTESTS FAILED\033[0m\n'; exit 1; fi
 
-# src/unicode_tables.h against the `regex` package it is generated from, on
-# every code point. Needs the export .venv. `make test` needs no Python: it
-# holds the table to the classes that tests/fixtures/tokenizer.gguf took from
-# the same package.
+# src/unicode_tables.h against its definition, Unicode 15.0.0 as the generator
+# makes it from the `regex` package, on every code point. Needs the export
+# .venv. `make test` needs no Python: it holds the table to the classes that
+# tests/fixtures/tokenizer.gguf carries.
 PY ?= .venv/bin/python
 tables-check:
 	@$(PY) tools/gen_unicode_tables.py --check

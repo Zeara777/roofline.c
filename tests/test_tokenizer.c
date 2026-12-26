@@ -7,11 +7,16 @@
  * cover: no reference Llama tokenizer was available offline, so agreement with
  * one is not claimed here.
  *
- * tokenizer.gguf also holds the pattern's character classes as the `regex`
- * package has them, taken from it one code point at a time. The splitter is
- * held to them on every code point, which is the gate on src/unicode_tables.h:
- * that table is generated from the same package, and this is where a table
- * from another Unicode version, or another idea of whitespace, would show.
+ * tokenizer.gguf also holds the pattern's character classes as of Unicode
+ * 15.0.0, the version this tokenizer is defined by: the classes of the `regex`
+ * package, taken from it one code point at a time, less what 15.0.0 had not
+ * assigned. The splitter is held to them on every code point, which is the
+ * gate on src/unicode_tables.h. That table is made from the same package, but
+ * it learns what 15.0.0 had assigned from a list, and the fixture from
+ * Python's character database; this is where a fault in either, a table from
+ * another Unicode version, or another idea of whitespace would show. The
+ * version itself is written three times, in the table, in the fixture and
+ * here, and the three must agree.
  *
  * Special tokens. Which tokens are recognised in text, and in what order when
  * two of them overlap, is the rule llama.cpp publishes; the fixture's expected
@@ -276,9 +281,16 @@ static void section_by_hand(void)
         "\xC2\xA0\x61",                                     /* NBSP leads a word */
         /* U+001C..U+001F are not \s: they join punctuation and end a whitespace run */
         "!\x1C", "\x1C|\t", " | \x1F", "\x1D\n|\x1E", "\x1F|1|\x1F",
-        /* U+0870, a letter since Unicode 14; U+10D40, a digit since 16 */
-        "a\xE0\xA1\xB0", "1\xF0\x90\xB5\x80|\xE0\xA1\xB0",
-        "\xF0\x90\xB5\x80\xF0\x90\xB5\x80\xF0\x90\xB5\x80|\xF0\x90\xB5\x80",
+        /* U+0870, a letter since Unicode 14. U+10D40, a digit since 16 and so
+         * of no class here: it does not continue a number, it leads a word as
+         * any one character of no class may, and four of them are one piece */
+        "a\xE0\xA1\xB0", "1|\xF0\x90\xB5\x80\xE0\xA1\xB0",
+        "\xF0\x90\xB5\x80\xF0\x90\xB5\x80\xF0\x90\xB5\x80\xF0\x90\xB5\x80",
+        /* Either side of Unicode 15.0.0. U+323AF, the last letter it assigned,
+         * continues a word; U+2EBF0, the first that 15.1 assigned, ends one
+         * and leads one. U+1E4F0, a digit of 15.0, continues a number. */
+        "a\xF0\xB2\x8E\xAF", "a|\xF0\xAE\xAF\xB0", "\xF0\xAE\xAF\xB0\x61|1",
+        "1\xF0\x9E\x93\xB0", "1\xF0\x9E\x93\xB0|\xF0\x90\xB5\x80",
     };
     for (size_t i = 0; i < sizeof CASE / sizeof CASE[0]; i++) {
         char text[64];
@@ -340,6 +352,22 @@ static int class_shown(uint32_t cp)
     if (probe("1", cp, 0, "", &b) == b) return 2;
     if (probe("\t", cp, 0, "\n", &b) == b + 1) return 3;
     return 0;
+}
+
+/* The Unicode version of the classes is part of the tokenizer's definition.
+ * It is written in the engine's table, in each fixture and on this line, and
+ * a fixture made for another version is no reference for this engine. */
+#define UNICODE_DEFINITION "15.0.0"
+
+static bool unicode_agrees(const gguf_t *fx)
+{
+    gguf_str_t u = { "none", 4 };
+    const bool named = gguf_get_str(fx, "fixtures.unicode_version", &u);
+    const bool ok = named && gguf_str_eq(u, UNICODE_DEFINITION)
+                    && strcmp(tc_tok_unicode_version(), UNICODE_DEFINITION) == 0;
+    if (!ok) fprintf(stderr, "  Unicode version: the engine's table %s, the fixture %.*s, this test %s\n",
+                     tc_tok_unicode_version(), (int)u.len, u.ptr, UNICODE_DEFINITION);
+    return ok;
 }
 
 static void section_classes(const gguf_t *fx)
@@ -418,11 +446,15 @@ static void section_classes(const gguf_t *fx)
     CHECK_EQ_U(found2, n2);
     CHECK_EQ_U(extra, 0);
 
-    gguf_str_t v = { "?", 1 };
+    gguf_str_t v = { "?", 1 }, src = { "?", 1 };
     gguf_get_str(fx, "fixtures.regex_version", &v);
+    gguf_get_str(fx, "fixtures.unicode_source", &src);
+    CHECK(unicode_agrees(fx));
     printf("   classes: %zu letters, %zu numbers, %zu whitespace, %zu others, each code point as\n"
-           "   regex %.*s has it; %zu + %zu contraction suffixes\n",
-           count[1], count[2], count[3], count[0], (int)v.len, v.ptr, n1, n2);
+           "   Unicode %s has it (the fixture: regex %.*s, less what %.*s\n"
+           "   has not assigned); %zu + %zu contraction suffixes\n",
+           count[1], count[2], count[3], count[0], tc_tok_unicode_version(),
+           (int)v.len, v.ptr, (int)src.len, src.ptr, n1, n2);
     free(want);
 }
 
@@ -741,6 +773,7 @@ static void section_real(void)
               && named[0] == 128001 && named[1] == 128009 && named[2] == 128008);
     gguf_close(&g);                                 /* the tables are copies */
     if (!gguf_open(&fx, FX_REAL, &A)) { fprintf(stderr, "  %s\n", fx.err); exit(1); }
+    CHECK(unicode_agrees(&fx));
     CHECK_EQ_U(t.n_vocab, gguf_u64_or(&fx, "real.n_vocab", 0));
     CHECK_EQ_U(t.n_merges, gguf_u64_or(&fx, "real.n_merges", 0));
 

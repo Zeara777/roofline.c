@@ -613,6 +613,11 @@ tc_tok_status_t tc_tok_encode(const tc_tokenizer_t *t, const char *text, size_t 
 
 /* ----------------------------------------------------------------- lookups */
 
+const char *tc_tok_unicode_version(void)
+{
+    return UC_TABLES_UNICODE;
+}
+
 const char *tc_tok_status_str(tc_tok_status_t s)
 {
     switch (s) {

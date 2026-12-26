@@ -529,14 +529,51 @@ family. Vocabulary, merges, token types and the pre-tokenizer's name are read
 from the GGUF, and a file that lacks one of them, or names a pre-tokenizer other
 than `llama-bpe`, is refused. The split pattern uses `\p{L}`, `\p{N}` and `\s`,
 which no libc regex has, so it is hand-written over the range tables in
-`src/unicode_tables.h`. Those tables are the classes of the `regex` package
-itself, asked one code point at a time (`tools/gen_unicode_tables.py`; regex
-2026.9.3, which carries Unicode 17.0.0), because that package running the
-published pattern is the reference the ids are gated against. Python's own
-Unicode database is not the same thing: against Python 3.12 the package has
-9,568 more letters and 93 more numbers, and its `\s` leaves out U+001C to
-U+001F, which `str.isspace()` accepts. The merges run on a heap that is gated against the plain
-definition, `tc_ref_bpe`.
+`src/unicode_tables.h`. Those tables are the classes of **Unicode 15.0.0**, and
+that version is part of the tokenizer's definition (`tc_tok_unicode_version()`):
+a code point assigned later is of no class here, not a letter and not a number,
+whatever a later Unicode made of it. The merges run on a heap that is gated
+against the plain definition, `tc_ref_bpe`.
+
+Why a version, and why that one. Which code points are letters depends on the
+Unicode version, and everything that runs this pattern carries another:
+
+| what runs the pattern | its Unicode version | how that is known |
+|---|---|---|
+| tiktoken, the reference tokenizer of the Llama 3 family, every release up to 0.7.0 (the reference code of Llama 3 pins 0.4.0, that of 3.1 names no version) | 15.0.0 | DERIVED: it keeps no lock file, so a wheel has the Rust `regex-syntax` tables of its build day, and those are 15.0.0 from 0.6.28 (2022-11) to 0.8.4 (2024-06) |
+| tiktoken 0.8.0 (2024-10) to 0.14.0 | 16.0.0 | DERIVED the same way: `regex-syntax` 0.8.5 to 0.8.11 |
+| Hugging Face `tokenizers`, which ran the pattern on Oniguruma up to 0.23 | 14.0.0 up to 0.21.0 (2024-11), 16.0.0 by 0.21.4 (2025-07) | read: the lock file of its Python binding names `onig` 6.4.0, whose bundled Oniguruma says 14.0.0, and later 6.5.1 |
+| llama.cpp | 15.1.0 | MEASURED: letters and numbers of its `src/unicode-data.cpp` equal the 15.1.0 data files at every commit of that file from 2024-05-09 to 2026-12-21; its generator reads whatever is latest |
+| the Python `regex` package, 2026.9.3 as pinned here | 17.0.0 | MEASURED: equal to the 17.0.0 data files; 18.0.0 from its next release |
+
+A model knows the pieces its training text was cut into. The reference code of
+Llama 3 (2024-04) and of 3.1 (2024-07) came out while every tiktoken build
+classed by 15.0.0, so that is the version here, and it stays: a table that
+follows a package moves with each of its releases, and one that follows another
+engine moves when that engine regenerates its own. All of the sources were read
+on 2026-12-25 and are listed at `UNICODE_VERSION` in
+`tools/gen_unicode_tables.py`. What is DERIVED there is not measured: no
+tiktoken build was opened or run.
+
+How much it matters: little, and only at the edges. MEASURED on the Llama 3.1
+vocabulary: of its 126,648 tokens that are whole UTF-8, none holds a code point
+newer than Unicode 7.0, so a newer character is always encoded as its bytes,
+under every table. Its class decides only which neighbours share a piece with
+it. `U+2EC37` (assigned in 15.1) followed by `'s` ends in `'` and `s` here
+(ids 6, 82) and in `'s` (596) for an engine on 15.1; `1`, `U+10D40` (a digit
+since 16.0), `234` ends in `234` (11727) here and in `2`, `34` (17, 1958) for an
+engine on 16.0 or later; `a`, `U+2EC37`, `b` has the same ids everywhere.
+
+The table is made from the `regex` package, which is asked for `\p{L}`, `\p{N}`
+and `\s` one code point at a time (`tools/gen_unicode_tables.py`). The package
+has no Age property to ask for an older version, so the 10,615 code points
+first assigned in 15.1, 16.0 and 17.0 are listed in the generator, from the
+public `DerivedAge.txt`, and taken out: 9,568 letters and 93 numbers. MEASURED:
+what is left equals the Unicode 15.0.0 data files on every code point
+(`--verify-ucd`, the one mode that fetches anything, and it refuses a file
+whose SHA-256 is not the one written beside it). Python's own Unicode database
+is not the source: its `str.isspace()` accepts U+001C to U+001F and `\s` does
+not.
 
 Before the split, the text is cut at special tokens, and the type a file gives a
 token decides who may write it. A **control** token (type 3) such as `<|eot_id|>`
@@ -552,13 +589,14 @@ Llama-3.1 vocabulary has 128,000 normal tokens, 256 control tokens and no
 user-defined one, so none of its ids moved when this rule came in.
 
 The gate is equality of splits and ids, and a byte-exact round trip
-(`test_tokenizer`, 1545 texts on a 448-token vocabulary trained for the fixture).
+(`test_tokenizer`, 1549 texts on a 448-token vocabulary trained for the fixture).
 The expected values come from the published pattern run by the `regex` package
-and from the merge loop of open_clip's own tokenizer, not from a port of this
-code. With `TC_REAL_GGUF` set to a Llama-3 file the same check runs on the real
-128,256-token vocabulary: 343 texts, 7,529 ids, all equal. The texts include
-U+001C to U+001F, letters first assigned in each Unicode version from 14.0 to
-17.0, and digits from each of those that added any (14.0, 15.0, 16.0, 17.0).
+on the text as Unicode 15.0.0 reads it, and from the merge loop of open_clip's
+own tokenizer, not from a port of this code. With `TC_REAL_GGUF` set to a
+Llama-3 file the same check runs on the real 128,256-token vocabulary: 347
+texts, 7,540 ids, all equal. The texts include U+001C to U+001F and code points
+on both sides of the definition: letters and digits first assigned in 14.0 and
+15.0, which have their class, and in 15.1, 16.0 and 17.0, which have none.
 
 Special tokens have texts of their own, each encoded twice, as a caller who asks
 for control tokens gets it and as text from outside is read: 295 on the fixture
@@ -571,20 +609,40 @@ five texts also carry the ids another engine gave. With the rule this tokenizer
 had until 2026-12-25 (special tokens only on request, the leftmost first) 364 of
 these checks fail.
 
-The tables have their own gate. The fixture carries the package's three classes
-and its case-insensitive contraction suffixes, and the test reads the class of
-each of the 1,112,064 code points off the splitter and requires the same one:
-145,672 letters, 1,924 numbers, 25 whitespace. With the tables this engine had
-until 2026-12-25 (Python 3.10's, Unicode 13.0.0) that test reports 14,431
-letters, 143 numbers and 4 whitespace characters in the wrong class, and 46 of
-the 343 real-vocabulary texts encode to other ids. `make tables-check` compares
-the header with the installed package directly; the generator refuses any
-`regex` version but the pinned one.
+The tables have their own gate. The fixture carries the three classes and the
+case-insensitive contraction suffixes, and the test reads the class of each of
+the 1,112,064 code points off the splitter and requires the same one: 136,104
+letters, 1,831 numbers, 25 whitespace. Table and fixture both start from the
+package and leave out what 15.0.0 had not assigned, and they learn what that is
+from two places: the table from the list in its generator, the fixture from the
+character database of the Python that writes it, which is Unicode 15.0.0 in
+Python 3.12 and is refused when it is another. So the gate is a check of that
+list too. The version itself is written three times, in the table, in the
+fixture and in the test, and the three must agree.
 
-What that does not show: the `regex` package running the pattern is one
-reference. The tokenizer of the model's own library was not run here, so
-agreement with it is **not verified**. An engine whose tables are of another
-Unicode version will class the code points assigned in between differently.
+Controls (MEASURED 2026-12-25, the new test on other tables): the 17.0.0 table
+this engine had before fails 804 checks, with 9,568 letters and 93 numbers in
+the wrong class; a 15.1.0 table, which is llama.cpp's, fails 38, with 622
+letters. Seven tables with one planted fault each are each caught: a letter and
+a digit of a later version added, a letter and a digit of 15.0 dropped, one
+separator made whitespace, the version string alone changed, and one range lost
+from the generator's list (two letters).
+Going from 17.0.0 to 15.0.0 changed the expected ids of 28 of the 343
+real-vocabulary texts that both fixtures have, and of 2 of the 1545 on the
+fixture vocabulary, where 792 are split differently. `make tables-check`
+compares the header with the definition directly; the generator refuses any
+`regex` version but the pinned one, and refuses, with no flag to skip it, a
+package whose Unicode is newer than its list accounts for.
+
+The table has moved twice, both times on 2026-12-25. Until then it was Python
+3.10's (Unicode 13.0.0, and four whitespace characters too many); then the
+package's, whole (17.0.0); now 15.0.0, for the reason above.
+
+What that does not show: the tokenizer of the model's own library was not run
+here, so agreement with it is **not verified**; that it classes by Unicode
+15.0.0 is DERIVED from its sources and release dates. Running it would settle
+it: tiktoken 0.4.0, asked for the class of every code point, has to give this
+table. That needs a package this repository does not install.
 
 One other engine was asked, once, on 2026-12-25 (MEASURED in a working session;
 the harness is not in this repository): a llama.cpp server build, over 8,351
@@ -595,10 +653,12 @@ differed has one of them:
 - U+001C to U+001F and the Unicode 14 and 15 letters and numbers. That was the
   old table, and the table above removes it.
 - Code points first assigned in Unicode 16.0 and 17.0: 8,946 letters and 93
-  numbers. That build classes them as "other"; its tables stop at 15.1 (inferred
-  from which code points it knows). This table follows the `regex` package, so
-  the two engines split a text with such a character differently: 121 of the
-  8,351 texts. Which side the original tokenizer takes is not known here.
+  numbers. That build classes them as "other": its tables are Unicode 15.1.0.
+  The table of that afternoon followed the `regex` package (17.0.0), so the two
+  engines split a text with such a character differently: 121 of the 8,351
+  texts. Which side the original tokenizer takes was not known then. As far as
+  its sources tell, neither: it classed by 15.0.0 (the table above). The table
+  is 15.0.0 now, and the third measurement below is what is left.
 - User-defined tokens (type 4). This tokenizer recognised them in text only when
   the caller asked for special tokens; that build recognises them always. A
   Llama-3.1 vocabulary has none, the fixture's has some. The rule above removes
@@ -618,11 +678,36 @@ the first measurement, taken before the table and before this rule:
 
 Of the 14 and 9, five were user-defined tokens and went with this rule; the rest
 went with the table. The real vocabulary has no user-defined token, so its
-numbers moved with the table alone. Every text that still differs holds a letter
-or number assigned after Unicode 15.1, which is the second difference above and
-is left as it is. The source of that build was not established: the rule was
-read from llama.cpp's master branch of the same week, and on every point
-measured the build behaves as that source reads.
+numbers moved with the table alone. Every text that still differed held a letter
+or number assigned after Unicode 15.1, which is the second difference above.
+The source of that build was not established: the rule was read from
+llama.cpp's master branch of the same week, and on every point measured the
+build behaves as that source reads.
+
+Then the table went from 17.0.0 to 15.0.0, and the comparison was made a third
+time (MEASURED on 2026-12-25, the same texts and the same build; the harness is
+still not in this repository). This engine was built three times: with the
+17.0.0 table, with the 15.0.0 table it has now, and with a 15.1.0 table as a
+control. Differences from that build:
+
+| | 17.0.0 table | 15.0.0 table (now) | 15.1.0 table (control) |
+|---|---|---|---|
+| code points classed differently, of the 1,112,064 | 9,039 | 622 | 0 |
+| the 8,351 varied texts, real vocabulary | 121 | 1 | 0 |
+| the 8,351 varied texts, fixture vocabulary | 4 | 1 | 0 |
+| the 222 with special tokens, real vocabulary | 2 and 2 | 1 and 1 | 0 and 0 |
+| the 222 with special tokens, fixture vocabulary | 0 and 0 | 1 and 1 | 0 and 0 |
+
+The control says what that build is: with a 15.1.0 table this engine gives its
+ids on every text and for every code point. So the whole difference between
+the two engines is now the 622 ideographs of CJK extension I, U+2EBF0 to
+U+2EE5D, which Unicode 15.1 assigned: letters there, of no class here, and
+(DERIVED, above) of none in the tokenizer the models were trained with. 104 of
+the 8,351 texts hold one of them; in 103 of those both engines still give the
+same ids, and the one that differs has U+2EC37 before `'m`. The difference did not only shrink, it moved: the same
+text is in the 222, which had no difference on the fixture vocabulary before.
+The fixture's own special texts and the overlapping vocabulary were not asked
+again; they hold no character newer than Unicode 1.1.
 
 Two more differences are known from that source and were not removed, because in
 both this engine is the stricter one (`src/tokenizer.h` has the list):
@@ -840,6 +925,11 @@ just did, peak resident memory included.
 - [x] Stop `tc-generate` at every end-of-generation token: the ones the file
       names in a key and the three of the Llama 3 format by name; the set is
       printed before a run
+- [x] Name the Unicode version of the tokenizer's classes: 15.0.0, the version
+      the family's reference tokenizer had while the models were trained; the
+      table, the fixture and the test each state it
+- [ ] Run that reference tokenizer (tiktoken 0.4.0) over every code point: it
+      makes the 15.0.0 a measurement; today it is derived from sources and dates
 
 ## Licence and attribution
 

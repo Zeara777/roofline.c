@@ -14,7 +14,8 @@ the vocabulary is copied.
 
 Where the expected ids come from. Neither the C code nor a port of it:
 
-  the split   the published llama-bpe pattern, run by the `regex` package
+  the split   the published llama-bpe pattern, run by the `regex` package on
+              the text as Unicode 15.0.0 reads it (UNICODE_VERSION below)
   the merges  the merge loop of open_clip's SimpleTokenizer (OpenAI's code)
   the bytes   the byte alphabet of the same file
   specials    the rule llama.cpp publishes (src/llama-vocab.cpp,
@@ -31,9 +32,19 @@ why the gate could not see that user-defined tokens were being missed.
 tokenizer.gguf also carries the classes themselves, asked of the `regex`
 package one code point at a time: \\p{L}, \\p{N}, \\s, and what the
 case-insensitive contraction suffixes match. tests/test_tokenizer.c holds the
-engine's table (src/unicode_tables.h) to them on every code point. The table is
-made from the same package by tools/gen_unicode_tables.py; this file does not
-read the table, so the fixture cannot inherit a fault of it.
+engine's table (src/unicode_tables.h) to them on every code point.
+
+The classes are those of one Unicode version, 15.0.0, which is the tokenizer's
+definition; the package carries a newer one. Both this file and the table's
+generator (tools/gen_unicode_tables.py) start from the package and leave out
+what 15.0.0 had not assigned, and they learn what that is from two places: the
+table's generator from a list taken from the public DerivedAge.txt, this file
+from the character database of the Python that runs it, which is Unicode
+15.0.0 in Python 3.12 and is refused when it is another. This file reads
+neither the table nor that list, so the fixture cannot inherit a fault of
+either, and test_tokenizer comparing the two on every code point is a check of
+both. (--age-from-list gives that up, on a Python with another database: the
+fixture then records it and the test prints it.)
 
 `lm` writes two tiny random-weight models (lm.gguf, lm_tied.gguf) and what they
 should compute (lm_ref.gguf). The reference forward below is plain torch in
@@ -52,6 +63,8 @@ import os
 import random
 import struct
 import sys
+import unicodedata
+from functools import lru_cache
 from pathlib import Path
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -68,6 +81,61 @@ GGML_I32 = 26
 
 PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
            r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+# The Unicode version of every expected split, id and class written here: the
+# tokenizer's definition. tools/gen_unicode_tables.py has the constant of the
+# same name and the reason for this version (it is the Unicode version of the
+# tokenizer the models were trained with). It is written a second time here,
+# and not imported, so that changing one of the two alone fails the tests.
+UNICODE_VERSION = "15.0.0"
+AGE_FROM_LIST = False           # --age-from-list
+# What stands in for a code point Unicode 15.0.0 had not assigned when the
+# pattern is run: a private-use code point, which is no letter, no number and
+# no whitespace in any version, and never will be.
+NO_CLASS = 0xE000
+
+
+@lru_cache(maxsize=None)
+def package_classes():
+    """The pattern's three classes as the `regex` package has them, whole (its
+    own Unicode version), asked for every code point. A surrogate is in none."""
+    import regex
+    out = {}
+    for name, p in (("letter", r"\p{L}"), ("number", r"\p{N}"), ("space", r"\s")):
+        r = regex.compile(p)
+        out[name] = [c for c in range(0x110000) if r.fullmatch(chr(c))]
+    assert not any(NO_CLASS in v for v in out.values())
+    return out
+
+
+@lru_cache(maxsize=None)
+def assigned():
+    """One byte per code point, 1 when Unicode UNICODE_VERSION had assigned it,
+    and where that was learned. From this Python's own character database; the
+    table's generator learns it from a list. See the top of this file."""
+    if AGE_FROM_LIST:
+        import gen_unicode_tables as gt
+        assert gt.UNICODE_VERSION == UNICODE_VERSION, gt.UNICODE_VERSION
+        gone = gt.later(UNICODE_VERSION)
+        return (bytes(c not in gone for c in range(0x110000)),
+                "the list of tools/gen_unicode_tables.py (NOT a second source)")
+    if unicodedata.unidata_version != UNICODE_VERSION:
+        sys.exit(f"ABORT: the tokenizer fixtures are Unicode {UNICODE_VERSION}, and this Python's "
+                 f"character database is {unicodedata.unidata_version}.\n"
+                 f"  It is the second source for what {UNICODE_VERSION} had assigned, so it has to "
+                 f"be that version: Python 3.12.\n"
+                 f"  --age-from-list takes the list of tools/gen_unicode_tables.py instead. The "
+                 f"table and the fixture then\n  share that list and the tests no longer check "
+                 f"it; run gen_unicode_tables.py --verify-ucd in its place.")
+    return (bytes(unicodedata.category(chr(c)) != "Cn" for c in range(0x110000)),
+            f"unicodedata {unicodedata.unidata_version}")
+
+
+def unicode_classes():
+    """The classes of Unicode UNICODE_VERSION: the package's, less every code
+    point that version had not assigned."""
+    known, _ = assigned()
+    return {name: [c for c in cps if known[c]] for name, cps in package_classes().items()}
 
 
 class Writer(gw.GGUFWriter):
@@ -92,6 +160,12 @@ class RefTokenizer:
         from open_clip.tokenizer import SimpleTokenizer, bytes_to_unicode
         self.pat = regex.compile(PATTERN)
         self.enc = bytes_to_unicode()
+        # Every code point the package calls a letter or a number and Unicode
+        # UNICODE_VERSION had not assigned. split() shows the pattern a code
+        # point of no class in its place.
+        known, _ = assigned()
+        whole = package_classes()
+        self.later = {c: NO_CLASS for c in whole["letter"] + whole["number"] if not known[c]}
         # GGUF's token types: 1 normal, 2 unknown, 3 control, 4 user defined,
         # 5 unused, 6 byte. The engine refuses 2, 5 and 6, so no expected ids
         # exist for them.
@@ -121,8 +195,17 @@ class RefTokenizer:
         self.bpe = SimpleTokenizer.bpe
 
     def split(self, text):
-        pieces = self.pat.findall(text)
-        assert "".join(pieces) == text
+        """The pieces of the text. The pattern is the published one, unchanged,
+        and it is run on the text as Unicode UNICODE_VERSION reads it: one code
+        point for one, so the pieces are cut out of the text itself at the same
+        places."""
+        seen = text.translate(self.later)
+        assert len(seen) == len(text)
+        pieces, at = [], 0
+        for p in self.pat.findall(seen):
+            pieces.append(text[at:at + len(p)])
+            at += len(p)
+        assert at == len(text) and "".join(pieces) == text
         return pieces
 
     def by_id(self, piece):
@@ -222,37 +305,33 @@ TEXTS = [
     # U+001C..U+001F: whitespace to str.isspace(), not to \s
     "a\x1cb \x1c \x1d\x1e\x1f!\x1c\n\x1c\t\x1f  \x1e x", "!\x1c", "\x1c\t", "  \x1c",
     "\x1f\n\n\x1f", "1\x1d2\x1e's\x1f",
-    # letters of Unicode 14.0 and 15.0, then of 15.1 to 17.0
+    # letters of Unicode 14.0 and 15.0; then code points that 15.1 to 17.0
+    # made letters, which are of no class here
     "x\u0870\u0887y \U00031350\U000323af \ua7c0\ua7c1 \U00010570\U00011f04",
     "\u088f \u1c89\u1c8a \U0002ebf0\U000323b0\U00033479 \U00013460 q\ua7cb\U00010d4a",
-    # digits of the same two groups; four in a row split after the third
+    # digits of the same two groups: the first split after the third in a row,
+    # the second are of no class and stay in one piece
     "1\U00011f50\U00011f51 \U00016ac0\U0001d2c0\U0001e4f0\U0001e4f1 x\U00011f59",
     "\U00010d40\U00010d41\U00010d42\U00010d43 9\U0001e5f1 \U00016ff4\U0001ccf0'd",
+    # either side of the definition: the last letter 15.0 assigned and the
+    # first that 15.1 did; a digit of 15.0 and one of 16.0, each after a digit
+    "a\U000323af\U0002ebf0b", "\U0002ebf0\U0002ee5d's", "12\U0001e4f0\U0001e4f1", "12\U00010d40\U00010d41",
     "'\u212a '\u212aelvin \u017f '\u0131",          # Kelvin sign and dotless i: no suffix
 ]
 
 # Code points whose class is not the same in every Unicode version or by every
 # definition of whitespace, in fixed lists so that the texts do not depend on
 # the Python that writes them. The first row of each pair is in Unicode 14.0 or
-# 15.0, the second in 15.1 to 17.0; none is in 13.0.
+# 15.0 and has its class here. The second is in 15.1 to 17.0: a letter or a
+# number to the package and to an engine with newer tables, and of no class in
+# Unicode 15.0.0, so of none here. None is in 13.0.
 EDGE_LETTERS = [0x0870, 0x0887, 0x08C8, 0x9FFD, 0xA7C0, 0x10570, 0x11F04, 0x16A70, 0x1E030,
-                0x31350, 0x323AF,
-                0x088F, 0x1C89, 0xA7CB, 0x105C0, 0x10D4A, 0x11380, 0x13460, 0x16D40, 0x2EBF0,
-                0x323B0, 0x33479]
-EDGE_NUMBERS = [0x11F50, 0x16AC0, 0x1D2C0, 0x1E4F0,
-                0x10D40, 0x116D0, 0x11BF0, 0x16FF4, 0x1CCF0, 0x1E5F1]
+                0x31350, 0x323AF]
+LATER_LETTERS = [0x088F, 0x1C89, 0xA7CB, 0x105C0, 0x10D4A, 0x11380, 0x13460, 0x16D40, 0x2EBF0,
+                 0x323B0, 0x33479]
+EDGE_NUMBERS = [0x11F50, 0x16AC0, 0x1D2C0, 0x1E4F0]
+LATER_NUMBERS = [0x10D40, 0x116D0, 0x11BF0, 0x16FF4, 0x1CCF0, 0x1E5F1]
 EDGE_OTHER = [0x1C, 0x1D, 0x1E, 0x1F]       # information separators: not \s
-
-
-def regex_classes():
-    """The pattern's three classes, asked of the `regex` package for every code
-    point. A surrogate is in none of them."""
-    import regex
-    out = {}
-    for name, p in (("letter", r"\p{L}"), ("number", r"\p{N}"), ("space", r"\s")):
-        r = regex.compile(p)
-        out[name] = [c for c in range(0x110000) if r.fullmatch(chr(c))]
-    return out
 
 
 def contraction_suffixes(cls):
@@ -272,9 +351,16 @@ def contraction_suffixes(cls):
     return one, sorted(two)
 
 
-def add_classes(w, cls):
+def add_version(w):
+    """Which Unicode version the expected values are, and how it was made."""
     import regex
     w.add_string("fixtures.regex_version", regex.__version__)
+    w.add_string("fixtures.unicode_version", UNICODE_VERSION)
+    w.add_string("fixtures.unicode_source", assigned()[1])
+
+
+def add_classes(w, cls):
+    import regex
     for name, cps in cls.items():
         flat = []
         for c in cps:
@@ -286,24 +372,30 @@ def add_classes(w, cls):
     one, two = contraction_suffixes(cls)
     w.add_i32("classes.suffix1", one)
     w.add_i32("classes.suffix2", [c for pair in two for c in pair])
-    print("  classes of regex " + regex.__version__ + ": "
+    print(f"  classes of Unicode {UNICODE_VERSION} (regex {regex.__version__}, less what "
+          f"{assigned()[1]} has not assigned): "
           + ", ".join(f"{len(v)} {k}" for k, v in cls.items())
           + f"; {len(one)} one-letter and {len(two)} two-letter contraction suffixes")
 
 
-def random_texts(rng, count, cls):
+def random_texts(rng, count):
     """Strings dense in class changes. The pools are the classes as the `regex`
-    package has them, whole, and the code points whose class depends on the
-    Unicode version or on the definition of whitespace."""
-    for name, edge in (("letter", EDGE_LETTERS), ("number", EDGE_NUMBERS)):
-        assert set(edge) <= set(cls[name]), name
+    package has them, whole: every code point that is a letter or a number in
+    any Unicode version up to the package's, so about one in fifteen of the
+    letters drawn is of no class in Unicode 15.0.0. Then the code points whose class
+    depends on the Unicode version or on the definition of whitespace."""
+    cls, now = package_classes(), unicode_classes()
+    for name, edge, late in (("letter", EDGE_LETTERS, LATER_LETTERS),
+                             ("number", EDGE_NUMBERS, LATER_NUMBERS)):
+        assert set(edge) <= set(now[name]), name
+        assert set(late) <= set(cls[name]) and not set(late) & set(now[name]), name
     seen = set(cls["letter"]) | set(cls["number"]) | set(cls["space"])
     assert not seen & set(EDGE_OTHER)
     other = [c for c in range(0x21, 0x3000) if c not in seen] + list(range(0x1F300, 0x1F600))
     pools = [cls["letter"], cls["number"], cls["space"], other,
              [ord(c) for c in "abcSTRtdmLlvVeE"], [ord(c) for c in "0123456789"],
              [0x20], [0x0A, 0x0D], [0x27], [0x20, 0x09, 0x0A], [ord(c) for c in ".,;{}[]\"-"],
-             EDGE_LETTERS, EDGE_NUMBERS, EDGE_OTHER]
+             EDGE_LETTERS + LATER_LETTERS, EDGE_NUMBERS + LATER_NUMBERS, EDGE_OTHER]
     return ["".join(chr(rng.choice(rng.choice(pools))) for _ in range(rng.randint(1, 24)))
             for _ in range(count)]
 
@@ -435,10 +527,10 @@ def make_tokenizer():
     w.add_string("general.architecture", "tc-tokenizer-fixtures")
     w.add_u32("fixtures.seed", SEED)
     add_vocab(w, tokens, types, merges)
-    cls = regex_classes()
-    add_classes(w, cls)
+    add_version(w)
+    add_classes(w, unicode_classes())
 
-    texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500, cls)
+    texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500)
     # The pieces below are those of the whole text, which is only what the
     # encoder sees when no special token cuts the text first.
     assert all(ref.partition(t, True) == [t] for t in texts)
@@ -541,9 +633,8 @@ def make_tokenizer_real(path):
     w.add_u32("fixtures.seed", SEED + 1)
     w.add_u32("real.n_vocab", len(tokens))
     w.add_u32("real.n_merges", len(merges))
-    import regex
-    w.add_string("fixtures.regex_version", regex.__version__)
-    texts = TEXTS + [CORPUS] + random_texts(rng, 300, regex_classes())
+    add_version(w)
+    texts = TEXTS + [CORPUS] + random_texts(rng, 300)
     ids = [ref.encode(t) for t in texts]
     add_texts(w, "plain", texts, {"ids": ids})
     # Control tokens by the names the Llama 3.1 prompt format publishes. A name
@@ -791,7 +882,13 @@ def main():
     sub.add_parser("tokenizer-real").add_argument("model")
     sub.add_parser("lm")
     sub.add_parser("json")
+    ap.add_argument("--age-from-list", action="store_true",
+                    help=f"tokenizer fixtures on a Python whose character database is not Unicode "
+                         f"{UNICODE_VERSION}: take what that version had assigned from the list of "
+                         f"tools/gen_unicode_tables.py. The fixture then is no check of that list.")
     args = ap.parse_args()
+    global AGE_FROM_LIST
+    AGE_FROM_LIST = args.age_from_list
     if args.what == "tokenizer":
         make_tokenizer()
     elif args.what == "lm":
