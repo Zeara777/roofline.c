@@ -13,6 +13,14 @@
  * that table is generated from the same package, and this is where a table
  * from another Unicode version, or another idea of whitespace, would show.
  *
+ * Special tokens. Which tokens are recognised in text, and in what order when
+ * two of them overlap, is the rule llama.cpp publishes; the fixture's expected
+ * ids are that rule written as a list of fragments in the generator, which is
+ * not how the C code does it. Five texts carry ids that another engine gave
+ * (SERVER below). The fixture also holds a second vocabulary, the first with
+ * three tokens respelled so that special tokens overlap, as a list of edits
+ * that are applied here to the parsed file in memory.
+ *
  * tokenizer.gguf holds a 448-token vocabulary trained for the purpose, and runs
  * everywhere. tokenizer_real.gguf holds texts and expected ids for the real
  * Llama-3 vocabulary and needs the model file that has it:
@@ -124,6 +132,8 @@ static int heap_matches_ref(const tc_tokenizer_t *t, const char *s, size_t n)
     return r;
 }
 
+static size_t special_texts(const tc_tokenizer_t *t, const gguf_t *fx, const char *prefix);
+
 /* ---- sections */
 
 static void section_fixture(const tc_tokenizer_t *t, const gguf_t *fx)
@@ -158,14 +168,101 @@ static void section_fixture(const tc_tokenizer_t *t, const gguf_t *fx)
     printf("   %zu texts, %zu pieces (%zu through the merges): splits, ids and round trip exact\n",
            tx.n, n_pieces, n_merged);
 
-    const texts_t sp = texts(fx, "special");
-    const rows_t with = rows(fx, "special.ids"), without = rows(fx, "special.ids_plain");
+    const size_t differ = special_texts(t, fx, "special");
+    printf("   %zu texts with special tokens: ids exact when control tokens are asked for and\n"
+           "   when they are not (%zu texts read differently)\n", texts(fx, "special").n, differ);
+}
+
+/* Both encodings of every text of one set. Returns how many texts the fixture
+ * encodes differently in the two. */
+static size_t special_texts(const tc_tokenizer_t *t, const gguf_t *fx, const char *prefix)
+{
+    char a[64], b[64];
+    snprintf(a, sizeof a, "%s.ids", prefix);
+    snprintf(b, sizeof b, "%s.ids_plain", prefix);
+    const texts_t sp = texts(fx, prefix);
+    const rows_t with = rows(fx, a), without = rows(fx, b);
+    CHECK_EQ_U(with.rows, sp.n);
+    CHECK_EQ_U(without.rows, sp.n);
+    size_t differ = 0;
     for (size_t i = 0; i < sp.n; i++) {
         const char *s = sp.bytes + sp.off[i];
         const size_t n = (size_t)(sp.off[i + 1] - sp.off[i]);
         CHECK(encode_matches(t, s, n, true, with, i));
         CHECK(encode_matches(t, s, n, false, without, i));
+        const int32_t wn = with.off[i + 1] - with.off[i], pn = without.off[i + 1] - without.off[i];
+        differ += wn != pn || memcmp(with.val + with.off[i], without.val + without.off[i],
+                                     (size_t)wn * sizeof(int32_t)) != 0;
     }
+    return differ;
+}
+
+/* What a llama.cpp server build answered for five texts on this vocabulary,
+ * asked for plain text (parse_special off). MEASURED on 2026-12-25 in a working
+ * session; the harness is not in this repository. These ids come from no code
+ * here: <mark> (446) and <mark>+ (447) are user-defined tokens, and that engine
+ * finds them without being asked. */
+static void section_server(const tc_tokenizer_t *t)
+{
+    static const struct { const char *s; size_t n; int32_t ids[6]; } SERVER[] = {
+        { "<mark>", 1, { 446 } },
+        { "<mark>+", 1, { 447 } },
+        { "<mark>+<mark> +<mark>++", 5, { 447, 446, 418, 447, 10 } },
+        { "  <mark>  x", 5, { 220, 220, 446, 220, 385 } },
+        { "x<mark>y", 3, { 87, 446, 88 } },
+    };
+    for (size_t i = 0; i < sizeof SERVER / sizeof SERVER[0]; i++) {
+        int32_t ids[32];
+        size_t n = 0;
+        const bool ok = tc_tok_encode(t, SERVER[i].s, strlen(SERVER[i].s), false, ids, 32, &n, &S)
+                        == TC_TOK_OK && n == SERVER[i].n
+                        && memcmp(ids, SERVER[i].ids, n * sizeof *ids) == 0;
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  \"%s\": %zu ids, the other engine gave %zu\n",
+                         SERVER[i].s, n, SERVER[i].n);
+    }
+}
+
+/* The second vocabulary: the fixture's own, with the tokens of variant.edit_id
+ * respelled and retyped so that special tokens overlap. Which one gets the
+ * text then is the order of the rule: the longest spelling first over the whole
+ * text, the lower id among equal lengths. */
+static void section_variant(gguf_t *g)
+{
+    gguf_arr_t *tok = &((gguf_kv_t *)gguf_find(g, "tokenizer.ggml.tokens"))->v.arr,
+               *typ = &((gguf_kv_t *)gguf_find(g, "tokenizer.ggml.token_type"))->v.arr;
+    const texts_t name = texts(g, "variant.edit");
+    const gguf_tensor_t *at = tensor(g, "variant.edit_id", GGML_TYPE_I32),
+                        *ty = tensor(g, "variant.edit_type", GGML_TYPE_I32);
+    CHECK(name.n > 0 && at->n_elem == name.n && ty->n_elem == name.n);
+    gguf_str_t *strs = malloc((size_t)tok->len * sizeof *strs);
+    int32_t *types = malloc((size_t)typ->len * sizeof *types);
+    if (strs == NULL || types == NULL) exit(1);
+    memcpy(strs, tok->strs, (size_t)tok->len * sizeof *strs);
+    memcpy(types, typ->data, (size_t)typ->len * sizeof *types);
+    for (size_t i = 0; i < name.n; i++) {
+        const int32_t id = ((const int32_t *)at->data)[i];
+        if (id < 0 || (uint64_t)id >= tok->len) exit(1);
+        strs[id] = (gguf_str_t){ name.bytes + name.off[i], (uint64_t)(name.off[i + 1] - name.off[i]) };
+        types[id] = ((const int32_t *)ty->data)[i];
+    }
+    gguf_str_t *const keep_strs = tok->strs;
+    const void *const keep_types = typ->data;
+    tok->strs = strs;
+    typ->data = types;
+    tc_tokenizer_t v;
+    const bool loaded = tc_tok_load(&v, g, &A);
+    tok->strs = keep_strs;
+    typ->data = keep_types;
+    CHECK(loaded);
+    if (loaded) {
+        const size_t differ = special_texts(&v, g, "variant");
+        printf("   %zu texts on a vocabulary whose special tokens overlap: ids exact both ways"
+               " (%zu read differently)\n", texts(g, "variant").n, differ);
+    } else {
+        fprintf(stderr, "  variant vocabulary: %s\n", v.err);
+    }
+    free(strs); free(types);
 }
 
 /* Splits worked out by hand from the pattern, '|' between pieces. */
@@ -486,6 +583,9 @@ static void section_real(void)
                              false, ids, i));
     printf("   real vocabulary: %d tokens, %d merges; %zu texts, %d ids exact\n",
            (int)t.n_vocab, (int)t.n_merges, tx.n, (int)ids.off[ids.rows]);
+    const size_t differ = special_texts(&t, &fx, "special");
+    printf("   real vocabulary: %zu texts with special tokens, ids exact both ways"
+           " (%zu read differently)\n", texts(&fx, "special").n, differ);
 
     /* Do the merges reach every token from its bytes? Where they do not, the
      * whole-piece rule changes the output, so the count says what it is worth. */
@@ -519,6 +619,8 @@ int main(void)
     section_by_hand();
     section_classes(&g);
     section_fixture(&t, &g);
+    section_server(&t);
+    section_variant(&g);
     section_contract(&t);
     section_refusals(&g);
     gguf_close(&g);

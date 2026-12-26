@@ -291,9 +291,10 @@ bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a)
     for (uint32_t b = 0, n = 0; b < 256; b++)
         if (!byte_is_plain(b)) shifted[n++] = (uint8_t)b;
 
-    /* ---- tokens. A normal token is spelled in the byte alphabet; a control
-     * or user token is literal text, and is kept out of the byte table so that
-     * plain text cannot reach it. */
+    /* ---- tokens. A normal token is spelled in the byte alphabet. A control
+     * or user-defined token is literal text and is kept out of the byte table:
+     * the only way to one is tc_tok_encode's cut of the text, which is where
+     * the rule about who may spell it lives. */
     uint32_t used = 0;
     for (uint32_t i = 0; i < V; i++) {
         const gguf_str_t str = toks->strs[i];
@@ -307,9 +308,13 @@ bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a)
             n = (size_t)str.len;
             memcpy(t->bytes + used, str.ptr, n);
             t->special[t->n_special++] = (int32_t)i;
+            t->n_user += t->type[i] == TC_TOK_USER;
         } else {
-            return ERR(t, "token %u has type %d, which is not implemented",
-                       i, (int)t->type[i]);
+            static const char *const NAME[] = { "undefined", "", "unknown", "", "", "unused", "byte" };
+            const int32_t ty = t->type[i];
+            return ERR(t, "token %u has type %d (%s), which is not implemented: only normal (1),"
+                       " control (3) and user defined (4)", i, (int)ty,
+                       ty >= 0 && ty <= 6 ? NAME[ty] : "not a type of the format");
         }
         t->span[i].off = used;
         t->span[i].len = (uint32_t)n;
@@ -327,8 +332,9 @@ bool tc_tok_load(tc_tokenizer_t *t, const gguf_t *g, arena_t *a)
         if (t->byte_id[b] < 0)
             return ERR(t, "no token for byte 0x%02X: some text could not be encoded", (unsigned)b);
 
-    /* Longest first, so a special that is a prefix of another loses to it.
-     * Insertion sort: a few hundred, already nearly in order. */
+    /* Longest first: the order tc_tok_encode looks for them in. The sort keeps
+     * equal lengths in the order of their ids. Insertion sort: a few hundred,
+     * already nearly in order. */
     for (int32_t i = 1; i < t->n_special; i++) {
         const int32_t id = t->special[i];
         int32_t j = i;
@@ -489,15 +495,29 @@ static tc_tok_status_t encode_piece(const tc_tokenizer_t *t, const unsigned char
 
 /* ----------------------------------------------------------------- encode */
 
-/* The special token that starts at s, longest first, or -1. */
-static int32_t special_at(const tc_tokenizer_t *t, const unsigned char *s, size_t n)
+/* Stage 3. What each byte of the text belongs to. */
+#define RAW  (-1)                   /* text, still to be split and merged     */
+#define REST (-2)                   /* inside a special token, after its start */
+
+/* Give one special token every place its spelling occurs in text that is still
+ * raw, left to right, never overlapping itself. An occurrence that reaches
+ * into a token found earlier is not one. */
+static void claim(const tc_tokenizer_t *t, int32_t id, const unsigned char *s, size_t len,
+                  int32_t *own)
 {
-    for (int32_t i = 0; i < t->n_special; i++) {
-        const tc_tok_span_t sp = t->span[t->special[i]];
-        if (sp.len <= n && t->bytes[sp.off] == s[0] &&
-            memcmp(t->bytes + sp.off, s, sp.len) == 0) return t->special[i];
+    const unsigned char *name = t->bytes + t->span[id].off;
+    const size_t n = t->span[id].len;
+    for (size_t i = 0; n <= len && i <= len - n;) {
+        const unsigned char *hit = memchr(s + i, name[0], len - n - i + 1);
+        if (hit == NULL) return;
+        i = (size_t)(hit - s);
+        bool free_run = memcmp(hit, name, n) == 0;
+        for (size_t k = 0; free_run && k < n; k++) free_run = own[i + k] == RAW;
+        if (!free_run) { i++; continue; }
+        own[i] = id;
+        for (size_t k = 1; k < n; k++) own[i + k] = REST;
+        i += n;
     }
-    return -1;
 }
 
 tc_tok_status_t tc_tok_encode(const tc_tokenizer_t *t, const char *text, size_t len,
@@ -513,27 +533,44 @@ tc_tok_status_t tc_tok_encode(const tc_tokenizer_t *t, const char *text, size_t 
         i += l;
     }
 
-    size_t n = 0, i = 0;
-    while (i < len) {
-        /* The run of plain text up to the next special token, or to the end. */
-        size_t end = len;
-        int32_t sp = -1;
-        if (parse_special)
-            for (size_t j = i; j < len; j++)
-                if ((sp = special_at(t, s + j, len - j)) >= 0) { end = j; break; }
+    /* The cut, before anything else sees the text. One special token at a
+     * time, longest spelling first. A user-defined token always takes part; a
+     * control token only when the caller asked. A vocabulary without
+     * user-defined tokens, read as plain text, has nothing to look for and
+     * needs no map. */
+    const size_t mark = arena_mark(scratch);
+    int32_t *own = NULL;
+    if (len > 0 && (parse_special ? t->n_special : t->n_user) > 0) {
+        if (len > SIZE_MAX / sizeof *own ||
+            (own = arena_alloc(scratch, len * sizeof *own, _Alignof(int32_t))) == NULL)
+            return TC_TOK_NO_SCRATCH;
+        for (size_t i = 0; i < len; i++) own[i] = RAW;
+        for (int32_t k = 0; k < t->n_special; k++)
+            if (parse_special || t->type[t->special[k]] == TC_TOK_USER)
+                claim(t, t->special[k], s, len, own);
+    }
 
-        while (i < end) {
+    tc_tok_status_t st = TC_TOK_OK;
+    size_t n = 0, i = 0;
+    while (i < len && st == TC_TOK_OK) {
+        if (own != NULL && own[i] != RAW) {
+            if (n >= cap) { st = TC_TOK_NO_ROOM; break; }
+            out[n++] = own[i];
+            i += t->span[own[i]].len;
+            continue;
+        }
+        /* A run of text between two special tokens is split and merged as if
+         * it were the whole text: the pattern does not look past its ends. */
+        size_t end = i;
+        while (end < len && (own == NULL || own[end] == RAW)) end++;
+        while (i < end && st == TC_TOK_OK) {
             const size_t l = tc_tok_next_piece(text + i, end - i);
-            const tc_tok_status_t st = encode_piece(t, s + i, l, out, cap, &n, scratch);
-            if (st != TC_TOK_OK) return st;
+            st = encode_piece(t, s + i, l, out, cap, &n, scratch);
             i += l;
         }
-        if (sp >= 0) {
-            if (n >= cap) return TC_TOK_NO_ROOM;
-            out[n++] = sp;
-            i += t->span[sp].len;
-        }
     }
+    arena_release(scratch, mark);
+    if (st != TC_TOK_OK) return st;
     *n_out = n;
     return TC_TOK_OK;
 }

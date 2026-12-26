@@ -175,7 +175,7 @@ mark is reported rather than guessed.
 | `tc-inspect` | **built** |
 | `tc-bandwidth` | **built**; M1 read bandwidth 62 GB/s, measured (spec 68.26) |
 | `tc-flops` | **built**; fp32 peak 101.8–102.1 GFLOP/s /thread, 473.7–496.9 /chip (median 487.4) over three quiet runs on 2026-12-12; ridge 7.6–8.0 flops/byte; loaded runs read 433.9–456.8 |
-| `io/` tokenizer | **built** for the Llama-3 family (`llama-bpe`), 16,720 checks; splits and ids at equality on 1545 texts against the `regex` package and open_clip's merge loop, and on 343 texts with the real 128,256-token vocabulary (opt-in, `TC_REAL_GGUF`); not compared with the tokenizer of the model's own library |
+| `io/` tokenizer | **built** for the Llama-3 family (`llama-bpe`), 17,947 checks; splits and ids at equality on 1545 texts against the `regex` package and open_clip's merge loop, and on 343 texts with the real 128,256-token vocabulary (opt-in, `TC_REAL_GGUF`); special tokens by llama.cpp's published rule (control tokens on request, user-defined ones always, the longest spelling first), 614 texts both ways and 141 on the real vocabulary; not compared with the tokenizer of the model's own library |
 | `ops/` LM reference kernels | **built** (`src/lm_ops.c`): rmsnorm, swiglu, rope (adjacent pairs, angles in double), causal grouped-query attention; each gated against float64 torch |
 | `models/lm` | **built** in fp32 for the Llama family, 277 checks; max \|Δlogit\| 1.7e-5 against float64 torch on two tiny random-weight models (bound 1e-4), the same bits on any pool; Q8_0 / Q4_K weights read in place; not yet compared with another engine and not yet run on a real model |
 | KV cache | **built**: static, fp32, one sequence, rewindable; any cut of a sequence into calls gives the whole run's bits on the reference kernels, and max \|Δlogit\| 1.5e-5 on the stage-02 ones |
@@ -191,8 +191,8 @@ mark is reported rather than guessed.
 
 Every check count above is what `make` printed on 2026-11-06, except `io/gguf`
 and `quant/`, which are 2026-12-12 (`test_quant`: 1955 checks; `make`: 6262), and `ops/`,
-`mha`, Q6_K and the LM half, which are 2026-12-25 (`make`: 41,949 checks in 14 test programs; 42,724 with a real Llama-3.1-8B Q4_K_M file given
-through `TC_REAL_GGUF`, of them 2905 in `test_quant`, 17,067 in `test_tokenizer`, 8,059 in
+`mha`, Q6_K and the LM half, which are 2026-12-25 (`make`: 43,176 checks in 14 test programs; 44,235 with a real Llama-3.1-8B Q4_K_M file given
+through `TC_REAL_GGUF`, of them 2905 in `test_quant`, 18,578 in `test_tokenizer`, 8,059 in
 `test_sampler` and 8,994 in `test_json_mask`). The scalar ViT
 forward cost **67.5 s of CPU per image**, single-threaded — the user time of
 `/usr/bin/time -p ./build/test_vit`, three runs, 67.4–67.7 s on 2026-09-12 —

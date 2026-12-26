@@ -27,9 +27,57 @@
  *      lowest rank in the file's merge list is joined, leftmost first, until
  *      no pair is in the list.
  *
- *   3. specials control tokens such as <|eot_id|> are recognised in the text
- *      only when the caller asks. Text from outside is encoded with
- *      parse_special = false, and then no spelling of it can produce one.
+ *   3. specials before the split, the text is cut at special tokens, and each
+ *      run of text between two of them is split and merged alone. Which tokens
+ *      are looked for depends on the type the file gives them:
+ *
+ *        type              asked for control tokens     plain text
+ *        1 normal          never looked for: stages 1 and 2 make them
+ *        3 control         found                        NOT found
+ *        4 user defined    found                        found
+ *        0, 2 unknown, 5 unused, 6 byte, any other: the file is refused
+ *
+ *      A control token such as <|eot_id|> is found only when the caller asks.
+ *      Text from outside is encoded with parse_special = false, and then no
+ *      spelling of it can produce a control token: it is not looked for, and
+ *      it is not in the table stage 2 reads.
+ *
+ *      A user-defined token CAN be spelled by text from outside, in either
+ *      mode. That is what the format means by user defined: a string the
+ *      model's author added to the vocabulary to be written in text. A file
+ *      that marks a token type 4 has said that anyone may write it.
+ *
+ *      When spellings overlap, the longest is looked for first, over the whole
+ *      text: each special token in turn, longest first, takes every place it
+ *      occurs in text not yet taken, left to right. So a longer token further
+ *      on wins over a shorter one that starts earlier. Among equal lengths the
+ *      lower id goes first.
+ *
+ *      This is the rule of llama.cpp, the engine the format comes from
+ *      (src/llama-vocab.cpp, tokenizer_st_partition, as its master branch had
+ *      it on 2026-12-25), with these differences, all stated rather than
+ *      hidden:
+ *
+ *      - Equal lengths. That engine sorts by length with a sort that does not
+ *        keep ties in order, so which of two overlapping special tokens of the
+ *        same length it prefers is not defined by its source. Here it is the
+ *        lower id.
+ *      - Whitespace beside a token is never removed. That engine strips it on
+ *        one side of some special tokens, and decides which from the model's
+ *        name or architecture string, not from anything the file says about
+ *        the token (a name containing "phi-3", "phi3" or "modern-bert"; the
+ *        architectures "aion", "nomic-bert-moe", "jina-bert-v3"; four named
+ *        pre-tokenizers, none of them llama-bpe). The families that rule is
+ *        for have another tokenizer model or pre-tokenizer and are refused
+ *        here already. A llama-bpe file that merely carries such a name would
+ *        be read differently by the two engines, and nothing here says so at
+ *        load: this engine reads no behaviour out of a name.
+ *      - That engine looks every split piece up among ALL tokens, so plain
+ *        text whose piece is exactly a control token's spelling becomes that
+ *        token there (possible only for a spelling the split leaves whole, as
+ *        "<|>" would be; not for <|eot_id|>). Here it cannot.
+ *      - Types 2, 5 and 6 are refused here. There, an unknown token is treated
+ *        as a control token, and unused and byte tokens are never looked for.
  *
  * Nothing about the vocabulary is assumed. Tokens, types, merges and the
  * pre-tokenizer's name come from the file, and a file is refused, with a
@@ -47,7 +95,9 @@
 #include "arena.h"
 #include "gguf.h"
 
-/* Token types as the file stores them (tokenizer.ggml.token_type). */
+/* Token types as the file stores them (tokenizer.ggml.token_type). The format
+ * defines six: 1 normal, 2 unknown, 3 control, 4 user defined, 5 unused,
+ * 6 byte. A file with a token of any type but these three is refused. */
 #define TC_TOK_NORMAL  1
 #define TC_TOK_CONTROL 3
 #define TC_TOK_USER    4
@@ -68,6 +118,7 @@ typedef struct {
     uint32_t       merges_mask;
     int32_t       *special;         /* control + user tokens, longest first   */
     int32_t        n_special;
+    int32_t        n_user;          /* how many of them are user defined      */
 
     int32_t        bos, eos;        /* -1 when the file names none            */
     int            add_bos;         /* the file's own flag; -1 when absent    */
@@ -91,7 +142,11 @@ const char *tc_tok_status_str(tc_tok_status_t s);
 /* Encode `len` bytes of UTF-8. A token is at least one byte, so cap = len is
  * always enough. No BOS is added: whether one belongs there is the caller's
  * decision, and t->add_bos says what the file has to say about it. On failure
- * *n_out is 0 and out's contents are unspecified. */
+ * *n_out is 0 and out's contents are unspecified.
+ *
+ * parse_special = true also finds control tokens in the text; user-defined
+ * tokens are found either way (stage 3 above). Text that did not come from the
+ * caller itself is encoded with false. */
 tc_tok_status_t tc_tok_encode(const tc_tokenizer_t *t, const char *text, size_t len,
                               bool parse_special, int32_t *out, size_t cap,
                               size_t *n_out, arena_t *scratch);

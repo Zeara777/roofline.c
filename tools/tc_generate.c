@@ -15,8 +15,10 @@
  *
  * The prompt is used as given. No chat template is applied: that belongs to the
  * caller. Control tokens spelled in the prompt are text unless --special is
- * given. When the file does not say whether a BOS token belongs in front, the
- * caller has to: a wrong guess changes every answer and announces nothing.
+ * given; user-defined tokens are read either way, because that is what the file
+ * says they are for. When the file does not say whether a BOS token belongs in
+ * front, the caller has to: a wrong guess changes every answer and announces
+ * nothing.
  */
 #include <errno.h>
 #include <stdio.h>

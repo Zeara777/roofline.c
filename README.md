@@ -536,8 +536,20 @@ published pattern is the reference the ids are gated against. Python's own
 Unicode database is not the same thing: against Python 3.12 the package has
 9,568 more letters and 93 more numbers, and its `\s` leaves out U+001C to
 U+001F, which `str.isspace()` accepts. The merges run on a heap that is gated against the plain
-definition, `tc_ref_bpe`. Control tokens such as `<|eot_id|>` are recognised in
-the text only when the caller asks for it, so text from outside cannot spell one.
+definition, `tc_ref_bpe`.
+
+Before the split, the text is cut at special tokens, and the type a file gives a
+token decides who may write it. A **control** token (type 3) such as `<|eot_id|>`
+is recognised only when the caller asks, so text from outside cannot spell one.
+A **user-defined** token (type 4) is recognised always, asked or not: that is
+what the format means by the type, a string the model's author added to the
+vocabulary to be written in text. When spellings overlap, the longest is looked
+for first over the whole text, and the lower id among equal lengths. This is the
+rule llama.cpp publishes (`src/llama-vocab.cpp`, `tokenizer_st_partition`);
+`src/tokenizer.h` says where this engine departs from that engine, and why. A
+file with a token of any other type (unknown, unused, byte) is refused. A
+Llama-3.1 vocabulary has 128,000 normal tokens, 256 control tokens and no
+user-defined one, so none of its ids moved when this rule came in.
 
 The gate is equality of splits and ids, and a byte-exact round trip
 (`test_tokenizer`, 1545 texts on a 448-token vocabulary trained for the fixture).
@@ -547,6 +559,17 @@ code. With `TC_REAL_GGUF` set to a Llama-3 file the same check runs on the real
 128,256-token vocabulary: 343 texts, 7,529 ids, all equal. The texts include
 U+001C to U+001F, letters first assigned in each Unicode version from 14.0 to
 17.0, and digits from each of those that added any (14.0, 15.0, 16.0, 17.0).
+
+Special tokens have texts of their own, each encoded twice, as a caller who asks
+for control tokens gets it and as text from outside is read: 295 on the fixture
+vocabulary, with user-defined tokens at the start, at the end, next to each
+other, next to whitespace, inside words and inside the spelling of a control
+token; 319 on a second vocabulary whose special tokens overlap one another; and
+141 on the real vocabulary. The expected ids are the published rule written as a
+list of fragments in the generator, which is not how the C code does it, and
+five texts also carry the ids another engine gave. With the rule this tokenizer
+had until 2026-12-25 (special tokens only on request, the leftmost first) 364 of
+these checks fail.
 
 The tables have their own gate. The fixture carries the package's three classes
 and its case-insensitive contraction suffixes, and the test reads the class of
@@ -576,9 +599,40 @@ differed has one of them:
   from which code points it knows). This table follows the `regex` package, so
   the two engines split a text with such a character differently: 121 of the
   8,351 texts. Which side the original tokenizer takes is not known here.
-- User-defined tokens (type 4). This tokenizer recognises them in text only when
-  the caller asks for special tokens; that build recognises them always. A
-  Llama-3.1 vocabulary has none, the fixture's has some. **Open.**
+- User-defined tokens (type 4). This tokenizer recognised them in text only when
+  the caller asked for special tokens; that build recognises them always. A
+  Llama-3.1 vocabulary has none, the fixture's has some. The rule above removes
+  it.
+
+After both changes the comparison was made again, the same way (MEASURED on
+2026-12-25; the harness is still not in this repository). Texts whose ids differ
+from that build's, as plain text and with control tokens asked for; "first" is
+the first measurement, taken before the table and before this rule:
+
+| texts | fixture vocabulary | real vocabulary |
+|---|---|---|
+| the 222 with special tokens | 0 and 0 (first: 14 and 9) | 2 and 2 (first: 34 and 34) |
+| the fixture's own special texts | 0 and 0 of 295 | 0 and 0 of 141 |
+| the 319 on the overlapping vocabulary | 0 and 0 | |
+| the 8,351 varied texts, plain | 4 (first: 41) | 121 (first: 590) |
+
+Of the 14 and 9, five were user-defined tokens and went with this rule; the rest
+went with the table. The real vocabulary has no user-defined token, so its
+numbers moved with the table alone. Every text that still differs holds a letter
+or number assigned after Unicode 15.1, which is the second difference above and
+is left as it is. The source of that build was not established: the rule was
+read from llama.cpp's master branch of the same week, and on every point
+measured the build behaves as that source reads.
+
+Two more differences are known from that source and were not removed, because in
+both this engine is the stricter one (`src/tokenizer.h` has the list):
+
+- That build looks every split piece up among all tokens, so plain text can
+  become a control token there when the split leaves the token's spelling whole.
+  MEASURED on a scratch vocabulary with a control token spelled `<|>`: the plain
+  text `a<|>b` came back as that token between `a` and `b`. Here it cannot.
+- That engine strips whitespace beside some special tokens, chosen by the
+  model's name. Nothing in the file says so, and this engine does not do it.
 
 **`lm_ops.c`** — the reference ops the family needs beyond `ops.c`: RMSNorm,
 SwiGLU, rotary embedding, and causal grouped-query attention over a key/value
@@ -724,8 +778,9 @@ just did, peak resident memory included.
 - [ ] **Gate still open:** the same logits from an independent engine, as a
       check that can be run again. Measured once by hand on the tiny fixture
       (2026-12-25, see the language-model path); nothing on a real model
-- [ ] Recognise user-defined tokens (type 4) in text without being asked, and
-      stop `tc-generate` at every end-of-generation token the file names
+- [x] Recognise user-defined tokens (type 4) in text without being asked, as the
+      format's reference engine does; ids against that engine measured again
+- [ ] Stop `tc-generate` at every end-of-generation token the file names
 
 ## Licence and attribution
 

@@ -17,10 +17,16 @@ Where the expected ids come from. Neither the C code nor a port of it:
   the split   the published llama-bpe pattern, run by the `regex` package
   the merges  the merge loop of open_clip's SimpleTokenizer (OpenAI's code)
   the bytes   the byte alphabet of the same file
+  specials    the rule llama.cpp publishes (src/llama-vocab.cpp,
+              tokenizer_st_partition), written down in RefTokenizer.partition
 
 What is written here is the glue between them. That makes this an independent
 check of each stage, and not a comparison with a reference Llama tokenizer:
-none is available offline.
+none is available offline. The rule for special tokens was read from another
+engine's source and written here as a list of fragments that is split again and
+again; the C code marks bytes of the text instead. Until 2026-12-25 this file
+and the C code shared one older rule (special tokens only on request), which is
+why the gate could not see that user-defined tokens were being missed.
 
 tokenizer.gguf also carries the classes themselves, asked of the `regex`
 package one code point at a time: \\p{L}, \\p{N}, \\s, and what the
@@ -86,8 +92,17 @@ class RefTokenizer:
         from open_clip.tokenizer import SimpleTokenizer, bytes_to_unicode
         self.pat = regex.compile(PATTERN)
         self.enc = bytes_to_unicode()
+        # GGUF's token types: 1 normal, 2 unknown, 3 control, 4 user defined,
+        # 5 unused, 6 byte. The engine refuses 2, 5 and 6, so no expected ids
+        # exist for them.
+        assert set(types) <= {1, 3, 4}, sorted(set(types))
         self.vocab = {t: i for i, (t, ty) in enumerate(zip(tokens, types)) if ty == 1}
-        self.special = [(t, i) for i, (t, ty) in enumerate(zip(tokens, types)) if ty != 1]
+        # The order special tokens are looked for: longest spelling first, in
+        # bytes. llama.cpp sorts by length alone, with a sort that does not
+        # keep equal lengths in order; the lower id first is the engine's
+        # choice for that case, and the fixture says so where it has one.
+        self.special = sorted(((t, i, ty) for i, (t, ty) in enumerate(zip(tokens, types))
+                               if ty != 1), key=lambda s: (-len(s[0].encode("utf-8")), s[1]))
 
         # open_clip's loop marks the end of a word on its last symbol. Giving
         # every merge a marked twin half a rank later makes the marker inert:
@@ -122,13 +137,41 @@ class RefTokenizer:
             i = min(c)[1]
             w[i:i + 2] = [w[i] + w[i + 1]]
 
+    def partition(self, text, special):
+        """The text as a list of fragments: a str is text still to be encoded,
+        an int is a token. One special token at a time, in the order above,
+        every fragment that is still text is cut at each place the token's
+        spelling occurs in it, left to right. A user-defined token (type 4)
+        takes part always: that is what the type means. A control token (type
+        3) takes part only when the caller asks. No whitespace is removed on
+        either side of a token."""
+        parts = [text] if text else []
+        for name, tid, ty in self.special:
+            if ty == 3 and not special:
+                continue
+            cut = []
+            for p in parts:
+                if isinstance(p, int):
+                    cut.append(p)
+                    continue
+                for k, rest in enumerate(p.split(name)):    # never overlapping
+                    if k:
+                        cut.append(tid)
+                    if rest:
+                        cut.append(rest)
+            parts = cut
+        return parts
+
     def encode(self, text, special=False):
-        if special:
-            # one split point at a time, leftmost first, longest on a tie
-            hits = [(text.find(n), -len(n), n, j) for n, j in self.special if n in text]
-            if hits:
-                at, _, n, j = min(hits)
-                return self.encode(text[:at]) + [j] + self.encode(text[at + len(n):], True)
+        out = []
+        for part in self.partition(text, special):
+            if isinstance(part, int):
+                out.append(part)
+            else:
+                out += self.encode_text(part)
+        return out
+
+    def encode_text(self, text):
         out = []
         for p in self.split(text):
             s = "".join(self.enc[b] for b in p.encode("utf-8"))
@@ -265,6 +308,70 @@ def random_texts(rng, count, cls):
             for _ in range(count)]
 
 
+# Texts with special tokens in them, encoded twice: as a caller who asks for
+# control tokens gets them, and as text from outside is read. The fixture's
+# vocabulary has three control tokens and two user-defined ones, <mark> and
+# <mark>+, one a prefix of the other.
+SPECIAL_TEXTS = [
+    "<|begin_of_text|>Hello<|eot_id|>", "<mark>+<mark> +<mark>++", "a<|eot_id|",
+    "<|eot_id|><|eot_id|>\n\n<|end_of_text|> <mark>", "  <mark>  x", "",
+    # a user-defined token alone, at the start, at the end
+    "<mark>", "<mark>+", "<mark>the reef", "the reef<mark>", "<mark>+the reef", "the reef<mark>+",
+    # two in a row
+    "<mark><mark>", "<mark><mark>+", "<mark>+<mark>+", "<mark>+<mark>", "<mark>++<mark>",
+    # next to whitespace: the split pattern then runs on each side alone, so a
+    # space before the token is no longer the leading space of a word
+    " <mark>", "<mark> ", " <mark> ", "   <mark>   ", "\n<mark>\n", "a \t<mark>\t b",
+    "x  <mark>+  y", "the <mark> reef", "the\n\n<mark>\n\nreef", " <mark>+ <mark> ",
+    # inside a word, a number, a contraction, a multi-byte character's neighbours
+    "x<mark>y", "the<mark>reef", "re<mark>+ef", "12<mark>345", "1234<mark>+5", "it<mark>'s",
+    "it'<mark>s", "caf\u00e9<mark>\u00e9", "\u4e2d<mark>\u6587",
+    # nearly one
+    "<mark", "mark>", "<Mark>", "<mark >", "< mark>", "<<mark>>", "<mark><mar", "<ma<mark>rk>",
+    # beside and inside the spelling of a control token
+    "<|eot_id|><mark>", "<mark><|eot_id|>", "<|eot_<mark>id|>", "<|eot_id|<mark>>",
+    "<<mark>|eot_id|>", "<|end_of_text<mark>+|>", "<mark>+<|begin_of_text|><mark>",
+    "<|eot_id|> <mark> <|end_of_text|>", "<|<mark>|>", "<|eot_id|><|eot_id|",
+    "<|begin_of_text|><|end_of_text|><|eot_id|>",
+]
+SPECIAL_PARTS = ["<mark>", "<mark>+", "<|eot_id|>", "<|end_of_text|>", "<|begin_of_text|>",
+                 "<", ">", "|", "<|", "|>", "mark", "+", " ", "\n", "the", "x", "12", "'s",
+                 "eot_id", "\u00e9"]
+
+# The same vocabulary with three tokens respelled or retyped, so that special
+# tokens overlap: (index, the token it replaces, new spelling, new type). None
+# of the three is a part or a result of a merge. Then
+#   zq<m      user defined, 4 bytes   its end is the start of <mark>
+#   <mark>    user defined, 6 bytes   (unchanged)
+#   rk>+<m    user defined, 6 bytes   overlaps <mark> on both sides, same length
+#   x<mark>z  control,      8 bytes   contains <mark>; its end is the start of zq<m
+VARIANT_EDITS = [(442, "zqx", "zq<m", 4), (444, "<|end_of_text|>", "x<mark>z", 3),
+                 (447, "<mark>+", "rk>+<m", 4)]
+VARIANT_TEXTS = [
+    "zq<mark>",             # the longer token is looked for first: z, q, <mark>
+    "<mark>+<mark>",        # equal lengths: the lower id first, so <mark> twice
+    "rk>+<mark>", "<mark>+<m", "rk>+<m", "rk>+<mrk>+<m", "zq<m", "zq<mzq<m", "zq<mark>k>+<m",
+    "x<mark>z",             # the control token when asked; x, <mark>, z otherwise
+    "x<mark>zq<m", "zq<mark>zq<m", "ax<mark>zb", "xx<mark>zz", "x<mark>+<mark>z",
+    "<|eot_id|>x<mark>z<|begin_of_text|>", " zq<m ", "the zq<mark> reef", "",
+]
+VARIANT_PARTS = ["<mark>", "rk>+<m", "zq<m", "x<mark>z", "<|eot_id|>", "<", "m", "a", "rk>",
+                 "k", ">", "+", "z", "q", "x", "<m", "zq", " ", "\n", "the"]
+
+
+def joined_texts(rng, count, parts):
+    """Strings made of a few parts each, so that tokens meet, nest and overlap."""
+    return ["".join(rng.choice(parts) for _ in range(rng.randint(1, 10))) for _ in range(count)]
+
+
+def add_special_texts(w, prefix, ref, texts):
+    """Both encodings of each text. Returns how many texts differ between them."""
+    asked = [ref.encode(t, True) for t in texts]
+    plain = [ref.encode(t) for t in texts]
+    add_texts(w, prefix, texts, {"ids": asked, "ids_plain": plain})
+    return sum(a != b for a, b in zip(asked, plain))
+
+
 def add_texts(w, prefix, texts, columns):
     """Texts as one byte tensor with offsets, and per column one id tensor."""
     enc = [t.encode("utf-8") for t in texts]
@@ -332,16 +439,31 @@ def make_tokenizer():
     add_classes(w, cls)
 
     texts = TEXTS + [CORPUS, "zqx zqx", "xzqx"] + random_texts(rng, 1500, cls)
+    # The pieces below are those of the whole text, which is only what the
+    # encoder sees when no special token cuts the text first.
+    assert all(ref.partition(t, True) == [t] for t in texts)
     add_texts(w, "plain", texts, {
         "ids": [ref.encode(t) for t in texts],
         "pieces": [[len(p.encode("utf-8")) for p in ref.split(t)] for t in texts]})
-    sp = ["<|begin_of_text|>Hello<|eot_id|>", "<mark>+<mark> +<mark>++", "a<|eot_id|",
-          "<|eot_id|><|eot_id|>\n\n<|end_of_text|> <mark>", "  <mark>  x", ""]
-    add_texts(w, "special", sp, {"ids": [ref.encode(t, True) for t in sp],
-                                 "ids_plain": [ref.encode(t) for t in sp]})
+
+    rng_sp = random.Random(SEED + 3)
+    sp = SPECIAL_TEXTS + joined_texts(rng_sp, 240, SPECIAL_PARTS)
+    n_sp = add_special_texts(w, "special", ref, sp)
+
+    vt, vty = list(tokens), list(types)
+    for at, was, name, ty in VARIANT_EDITS:
+        assert vt[at] == was and name not in vt, (at, was, name)
+        vt[at], vty[at] = name, ty
+    add_texts(w, "variant.edit", [name for _, _, name, _ in VARIANT_EDITS], {})
+    w.add_i32("variant.edit_id", [at for at, _, _, _ in VARIANT_EDITS])
+    w.add_i32("variant.edit_type", [ty for _, _, _, ty in VARIANT_EDITS])
+    var = VARIANT_TEXTS + joined_texts(rng_sp, 300, VARIANT_PARTS)
+    n_var = add_special_texts(w, "variant", RefTokenizer(vt, vty, merges), var)
+
     n = w.write()
     print(f"wrote {w.path}  ({n / 1024:.1f} KiB; {len(tokens)} tokens, {len(merges)} merges, "
-          f"{len(texts)} texts)")
+          f"{len(texts)} texts; {len(sp)} with special tokens, {n_sp} of them read differently "
+          f"on request; {len(var)} on the variant vocabulary, {n_var})")
 
 
 # --------------------------------------------------------- the real vocabulary
@@ -389,6 +511,23 @@ def read_metadata(path, keys):
     return out
 
 
+REAL_SPECIAL_TEXTS = [
+    "<|begin_of_text|>", "<|end_of_text|>", "<|eot_id|>", "<|eom_id|>", "<|python_tag|>",
+    "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are a helpful "
+    "assistant<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"
+    "<|start_header_id|>assistant<|end_header_id|>\n\n",
+    "<|python_tag|>brave_search.call(query=\"reef\")<|eom_id|>",
+    "<|reserved_special_token_0|><|reserved_special_token_2|><|reserved_special_token_24|>",
+    "<|finetune_right_pad_id|> <|eot_id|> \n<|end_of_text|>", "a<|eot_id|", "|eot_id|>",
+    "<|eot_id|><|eot_id|", "<|EOT_ID|>", "<| eot_id |>", "<|eot_<|eom_id|>id|>",
+    "<|<|eot_id|>|>", "the<|eot_id|>reef", " <|eot_id|> ", "12<|eom_id|>345", "it<|eot_id|>'s", "",
+]
+REAL_SPECIAL_PARTS = ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|begin_of_text|>",
+                      "<|start_header_id|>", "<|end_header_id|>", "<|python_tag|>",
+                      "<|reserved_special_token_7|>", "<|", "|>", "<", ">", "|", "eot_id",
+                      "_", " ", "\n", "the", "12", "'s"]
+
+
 def make_tokenizer_real(path):
     rng = random.Random(SEED + 1)
     k = "tokenizer.ggml."
@@ -407,9 +546,15 @@ def make_tokenizer_real(path):
     texts = TEXTS + [CORPUS] + random_texts(rng, 300, regex_classes())
     ids = [ref.encode(t) for t in texts]
     add_texts(w, "plain", texts, {"ids": ids})
+    # Control tokens by the names the Llama 3.1 prompt format publishes. A name
+    # that is no token of the file is text in both encodings.
+    sp = REAL_SPECIAL_TEXTS + joined_texts(random.Random(SEED + 4), 120, REAL_SPECIAL_PARTS)
+    n_sp = add_special_texts(w, "special", ref, sp)
+    n_user = sum(ty == 4 for ty in types)
     n = w.write()
     print(f"wrote {w.path}  ({n / 1024:.1f} KiB; {len(texts)} texts, "
-          f"{sum(map(len, ids))} ids)")
+          f"{sum(map(len, ids))} ids; {len(sp)} with special tokens, {n_sp} of them read "
+          f"differently on request; the vocabulary has {n_user} user-defined tokens)")
 
 
 # ------------------------------------------------------------- the tiny models
