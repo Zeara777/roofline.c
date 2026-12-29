@@ -540,7 +540,8 @@ Unicode version, and everything that runs this pattern carries another:
 
 | what runs the pattern | its Unicode version | how that is known |
 |---|---|---|
-| tiktoken, the reference tokenizer of the Llama 3 family, every release up to 0.7.0 (the reference code of Llama 3 pins 0.4.0, that of 3.1 names no version) | 15.0.0 | DERIVED: it keeps no lock file, so a wheel has the Rust `regex-syntax` tables of its build day, and those are 15.0.0 from 0.6.28 (2022-11) to 0.8.4 (2024-06) |
+| tiktoken 0.4.0: the reference tokenizer of the Llama 3 family, in the release the reference code of Llama 3 pins | 15.0.0 | MEASURED 2026-12-26 by running it (`tools/measure_tiktoken_classes.py`): asked for the class of each of the 1,112,064 scalar values, it gives this engine's table on every one, 0 differences; the same reading differs from the data files of 14.0.0 on 4,388 code points, of 15.1.0 on 622, of 16.0.0 on 5,004. The binary is the macOS arm64 wheel for CPython 3.10 from PyPI, which names `regex-syntax` 0.7.1 inside |
+| tiktoken, its other releases up to 0.7.0 (the reference code of Llama 3.1 names no version) | 15.0.0 | DERIVED: it keeps no lock file, so a wheel has the Rust `regex-syntax` tables of its build day, and those are 15.0.0 from 0.6.28 (2022-11) to 0.8.4 (2024-06) |
 | tiktoken 0.8.0 (2024-10) to 0.14.0 | 16.0.0 | DERIVED the same way: `regex-syntax` 0.8.5 to 0.8.11 |
 | Hugging Face `tokenizers`, which ran the pattern on Oniguruma up to 0.23 | 14.0.0 up to 0.21.0 (2024-11), 16.0.0 by 0.21.4 (2025-07) | read: the lock file of its Python binding names `onig` 6.4.0, whose bundled Oniguruma says 14.0.0, and later 6.5.1 |
 | llama.cpp | 15.1.0 | MEASURED: letters and numbers of its `src/unicode-data.cpp` equal the 15.1.0 data files at every commit of that file from 2024-05-09 to 2026-12-21; its generator reads whatever is latest |
@@ -552,8 +553,9 @@ classed by 15.0.0, so that is the version here, and it stays: a table that
 follows a package moves with each of its releases, and one that follows another
 engine moves when that engine regenerates its own. All of the sources were read
 on 2026-12-25 and are listed at `UNICODE_VERSION` in
-`tools/gen_unicode_tables.py`. What is DERIVED there is not measured: no
-tiktoken build was opened or run.
+`tools/gen_unicode_tables.py`. One release was then run, 0.4.0, on 2026-12-26,
+and that row is MEASURED. The rows that say DERIVED are not: no other tiktoken
+build was run, and which build cut the training text is not published.
 
 How much it matters: little, and only at the edges. MEASURED on the Llama 3.1
 vocabulary: of its 126,648 tokens that are whole UTF-8, none holds a code point
@@ -638,11 +640,42 @@ The table has moved twice, both times on 2026-12-25. Until then it was Python
 3.10's (Unicode 13.0.0, and four whitespace characters too many); then the
 package's, whole (17.0.0); now 15.0.0, for the reason above.
 
-What that does not show: the tokenizer of the model's own library was not run
-here, so agreement with it is **not verified**; that it classes by Unicode
-15.0.0 is DERIVED from its sources and release dates. Running it would settle
-it: tiktoken 0.4.0, asked for the class of every code point, has to give this
-table. That needs a package this repository does not install.
+The tokenizer of the model's own library was then run, once (MEASURED
+2026-12-26, `tools/measure_tiktoken_classes.py`). tiktoken 0.4.0 was given the
+published pattern and asked the three questions `test_tokenizer` asks this
+engine, for each of the 1,112,064 scalar values: is it a letter, a number,
+whitespace. Its answers are `src/unicode_tables.h` on every one: 136,104
+letters, 1,831 numbers, 25 whitespace, 0 differences. The three constructs the
+pattern builds from those classes (`[^\s\p{L}\p{N}]`, `[^\r\n\p{L}\p{N}]`,
+`\S`) agree with them on every code point, and the contraction suffixes are the
+9 of one letter (U+017F among them) and 12 of two that the fixture holds this
+engine to. Held against the public data files, what it showed is Unicode 15.0.0
+and no neighbour:
+
+| Unicode data files | code points tiktoken 0.4.0 classes differently |
+|---|---:|
+| 14.0.0 | 4,388 (4,348 letters, 40 numbers) |
+| 15.0.0 | 0 |
+| 15.1.0 | 622 letters |
+| 16.0.0 | 5,004 (4,924 letters, 80 numbers) |
+
+The same script on other tables (controls): the 15.1.0 table differs on those
+622, the 16.0.0 table on those 5,004, and a table with two planted faults on
+those two. What was run is one binary, the wheel
+`tiktoken-0.4.0-cp310-cp310-macosx_11_0_arm64.whl` from PyPI (SHA-256
+`450d5048…963c1285`, whole in the script), built 2023-05-07, on CPython 3.10.0;
+it names fancy-regex 0.10.0, regex 1.8.1 and regex-syntax 0.7.1 inside. The four
+Linux x86_64 wheels of that release name the same three crates (read, not run).
+
+The script is not part of `make` and tiktoken is not a dependency of this
+repository: it is installed by hash into a throwaway environment, as the
+script's first lines say, and run with the network cut. About 40 s.
+
+What that does not show: ids. tiktoken was asked for splits, with a vocabulary
+made for the asking, not for the ids of the Llama 3 vocabulary, so the merges
+were **not** compared with it. And it is one release: that the others up to
+0.7.0 class the same way, and that the training text was cut by such a build,
+stay DERIVED.
 
 One other engine was asked, once, on 2026-12-25 (MEASURED in a working session;
 the harness is not in this repository): a llama.cpp server build, over 8,351
@@ -656,9 +689,10 @@ differed has one of them:
   numbers. That build classes them as "other": its tables are Unicode 15.1.0.
   The table of that afternoon followed the `regex` package (17.0.0), so the two
   engines split a text with such a character differently: 121 of the 8,351
-  texts. Which side the original tokenizer takes was not known then. As far as
-  its sources tell, neither: it classed by 15.0.0 (the table above). The table
-  is 15.0.0 now, and the third measurement below is what is left.
+  texts. Which side the original tokenizer takes was not known then. Neither:
+  it classes by 15.0.0 (the table above; MEASURED on tiktoken 0.4.0 the day
+  after). The table is 15.0.0 now, and the third measurement below is what is
+  left.
 - User-defined tokens (type 4). This tokenizer recognised them in text only when
   the caller asked for special tokens; that build recognises them always. A
   Llama-3.1 vocabulary has none, the fixture's has some. The rule above removes
@@ -928,8 +962,9 @@ just did, peak resident memory included.
 - [x] Name the Unicode version of the tokenizer's classes: 15.0.0, the version
       the family's reference tokenizer had while the models were trained; the
       table, the fixture and the test each state it
-- [ ] Run that reference tokenizer (tiktoken 0.4.0) over every code point: it
-      makes the 15.0.0 a measurement; today it is derived from sources and dates
+- [x] Run that reference tokenizer (tiktoken 0.4.0) over every code point: its
+      classes are this engine's table on all 1,112,064 scalar values, so the
+      15.0.0 is a measurement for that release
 
 ## Licence and attribution
 

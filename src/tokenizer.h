@@ -18,12 +18,16 @@
  *      and that version is part of this tokenizer's definition. It is the
  *      version the tokenizer of the Llama 3 and 3.1 models classed by when
  *      their training text was cut into pieces (tiktoken, on the Rust regex
- *      crate as it was from late 2022 to mid 2024; DERIVED from its sources
- *      and release dates, which tools/gen_unicode_tables.py lists). A code
- *      point assigned after 15.0.0 is of no class here, not a letter and not
- *      a number, whatever a later Unicode made of it. The table does not move
- *      when a package or another engine does; tc_tok_unicode_version() names
- *      the version, and test_tokenizer holds every code point to it.
+ *      crate as it was from late 2022 to mid 2024). MEASURED 2026-12-26 on
+ *      tiktoken 0.4.0, the release the reference code of Llama 3 pins: asked
+ *      for the class of every code point, it gives this table, with no
+ *      difference (tools/measure_tiktoken_classes.py; not part of make). For
+ *      its other releases of that time it is DERIVED from sources and release
+ *      dates, which tools/gen_unicode_tables.py lists. A code point assigned
+ *      after 15.0.0 is of no class here, not a letter and not a number,
+ *      whatever a later Unicode made of it. The table does not move when a
+ *      package or another engine does; tc_tok_unicode_version() names the
+ *      version, and test_tokenizer holds every code point to it.
  *
  *      \s is Unicode's White_Space, the same 25 code points in every version
  *      from 13.0 to 18.0: U+001C to U+001F, which Python's str.isspace()

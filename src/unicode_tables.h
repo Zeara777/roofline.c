@@ -3,9 +3,11 @@
  * The classes of the llama-bpe split pattern, \p{L}, \p{N} and \s, as of
  * Unicode 15.0.0. The version is a definition and follows no package: 15.0.0
  * is the Unicode version of the tokenizer the Llama 3 and 3.1 models were
- * trained with (tiktoken, on the Rust regex crate of its day; DERIVED, the
- * sources are at UNICODE_VERSION in the generator). A code point assigned
- * later is of no class here, as it was of none then.
+ * trained with (tiktoken, on the Rust regex crate of its day; MEASURED on
+ * tiktoken 0.4.0, the release the reference code of Llama 3 pins, which
+ * gives this table on every code point: tools/measure_tiktoken_classes.py;
+ * the sources are at UNICODE_VERSION in the generator). A code point
+ * assigned later is of no class here, as it was of none then.
  *
  * How it is made: for every code point the three constructs were asked of
  * regex 2026.9.3, which carries Unicode 17.0.0, and the code points first

@@ -75,8 +75,23 @@ REGEX_UNICODE = "17.0.0"        # what that version carries; LATER reaches exact
 # llama-models, first commit 2024-07-23) uses tiktoken with the same pattern
 # and names no version; 0.7.0 was the newest that day. So a code point that
 # Unicode 15.0.0 had not assigned was of no class when the text these models
-# learned from was tokenized: not a letter, not a number. DERIVED from those
-# sources and dates (read 2026-12-25). No tiktoken wheel was opened or run.
+# learned from was tokenized: not a letter, not a number.
+#
+# MEASURED 2026-12-26 for the pinned release, by running it
+# (tools/measure_tiktoken_classes.py, in a throwaway environment and outside
+# `make`): tiktoken 0.4.0, asked for the class of each of the 1,112,064 scalar
+# values with the three probes of test_tokenizer, gives the table of this file
+# on every one: 136,104 letters, 1,831 numbers, 25 whitespace, 0 differences.
+# The same reading differs from the Unicode data files of 14.0.0 on 4,388 code
+# points, of 15.1.0 on 622 and of 16.0.0 on 5,004, and from those of 15.0.0 on
+# none. The binary: tiktoken-0.4.0-cp310-cp310-macosx_11_0_arm64.whl from PyPI
+# (SHA-256 450d5048...963c1285, whole in the script), built 2023-05-07, on
+# CPython 3.10.0; it names fancy-regex 0.10.0, regex 1.8.1 and regex-syntax
+# 0.7.1 inside, a regex-syntax of the 15.0.0 window above. The four Linux
+# x86_64 wheels of 0.4.0 name the same three crates (read, not run).
+# Still DERIVED from the sources and dates above (read 2026-12-25): the other
+# releases up to 0.7.0, and that the training text was cut by such a build;
+# which build that was is not published.
 #
 # What else is in use, by the same reading. Hugging Face tokenizers ran the
 # pattern on Oniguruma up to 0.23: Unicode 14.0.0 up to 0.21.0 (2024-11; the
@@ -258,9 +273,11 @@ def render(package, whole, version=UNICODE_VERSION):
     put(" * The classes of the llama-bpe split pattern, \\p{L}, \\p{N} and \\s, as of")
     put(f" * Unicode {version}. The version is a definition and follows no package: {UNICODE_VERSION}")
     put(" * is the Unicode version of the tokenizer the Llama 3 and 3.1 models were")
-    put(" * trained with (tiktoken, on the Rust regex crate of its day; DERIVED, the")
-    put(" * sources are at UNICODE_VERSION in the generator). A code point assigned")
-    put(" * later is of no class here, as it was of none then.")
+    put(" * trained with (tiktoken, on the Rust regex crate of its day; MEASURED on")
+    put(" * tiktoken 0.4.0, the release the reference code of Llama 3 pins, which")
+    put(" * gives this table on every code point: tools/measure_tiktoken_classes.py;")
+    put(" * the sources are at UNICODE_VERSION in the generator). A code point")
+    put(" * assigned later is of no class here, as it was of none then.")
     put(" *")
     put(" * How it is made: for every code point the three constructs were asked of")
     put(f" * regex {package}, which carries Unicode {REGEX_UNICODE}, and the code points first")
