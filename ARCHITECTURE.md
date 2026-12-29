@@ -213,7 +213,7 @@ peak is a measured 4.3–4.5x one core), and on 2026-11-06 it was spent:
 `src/pool.c` runs both kernels on all eight cores and the forward is
 **0.52 s** (best of 40 resident forwards, 0.521–0.528 across them,
 `tc-encode --threads=8 --repeat=41`, quiet machine, 2026-12-12, built at
-`d0f5214`), a 4.3x against 2.24 s on one thread, with the bits unchanged. The same profile on the eight-thread forward
+`80e9f7e`), a 4.3x against 2.24 s on one thread, with the bits unchanged. The same profile on the eight-thread forward
 then showed the reference norms, GELU and adds at 16–18% of its *wall* time —
 seven workers asleep while one thread ran them — so they now run on the pool
 too, as the reference kernels called on row ranges; that took the forward from

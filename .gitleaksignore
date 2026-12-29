@@ -21,4 +21,4 @@ README.md:generic-api-key:17
 
 # Same README.md prose, seen again by the full-history scan at its older line 7.
 # History fingerprints are commit-scoped, so this entry covers that one blob.
-c22d3627cde3b966b8ce84dfa1e14b6874d95a23:README.md:generic-api-key:7
+c4168094cb386750eef182fafda6e9853d7dd54c:README.md:generic-api-key:7

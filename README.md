@@ -121,7 +121,7 @@ $ ./build/tc-flops
 ```
 
 (Each line is the median of three `make flops` runs on a quiet machine,
-2026-12-12, binaries built at `d0f5214`: 1-minute load 1.3–1.4 when they
+2026-12-12, binaries built at `80e9f7e`: 1-minute load 1.3–1.4 when they
 started, no other process above 6% CPU. The 8-thread peak spread 473.7–496.9;
 every other line moved less than 2%. The loaded 2026-11-06 runs had put the
 8-thread peak at 438.4 — the load depressed the *peak*, not the kernel:
@@ -260,7 +260,7 @@ Q8_0, 4.6e-7 for Q4_K, 4.4e-7 for Q6_K, 3.4e-7 on real Llama blocks) and the usu
 across pools of 1, 2, 3, 4 and 8 threads.
 
 ```
-$ ./build/tc-flops    # MEASURED 2026-12-12, median of three runs on a quiet machine (d0f5214)
+$ ./build/tc-flops    # MEASURED 2026-12-12, median of three runs on a quiet machine (80e9f7e)
   tc_linear_q — Q8_0 weights (8.50 bits each), decoded inside the loop
     GEMV [1,4096] x [14336,4096]^T, 1 thread   21.19 GFLOP/s   11.3 GB/s of weights = 18.2% of 62.0
     GEMV, 8 threads                   98.03 GFLOP/s   52.1 GB/s of weights = 84.0% of 62.0
@@ -496,7 +496,7 @@ resident, or a thread the OS parked under load (on the loaded machine of
 2026-11-06 a one-thread worst was 5.3 s for 2.3 s of CPU). With a pool the ratio is also the parallelism
 achieved — 7.9x of CPU for a 4.3x wall speedup, the difference being the four
 efficiency cores burning seconds for less work, and the workers' spin. The
-compute figures, MEASURED 2026-12-12 on a quiet machine (`d0f5214`, the commands
+compute figures, MEASURED 2026-12-12 on a quiet machine (`80e9f7e`, the commands
 above): **2.24 s on one thread, 0.52 s on eight** (best of 10 and of 40 resident
 forwards; the 40 spread 0.521–0.528), 0.79 s on four, from 2.88 s before `tc_mha`
 and 67.5 s before any stage-02 kernel. The embedding's bits were identical
